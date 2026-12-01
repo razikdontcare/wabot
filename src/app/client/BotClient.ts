@@ -4,7 +4,7 @@ import {
   AuthenticationState,
   Browsers,
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidBroadcast,
   makeWASocket,
   proto,
@@ -104,6 +104,16 @@ export class BotClient {
         this.sock = null;
       }
 
+      const { version, isLatest, error } = await fetchLatestWaWebVersion({
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!isLatest) {
+        throw new Error("Could not fetch the current WhatsApp Web version", {
+          cause: error,
+        });
+      }
+      log.info(`Using WhatsApp Web version ${version.join(".")}`);
+
       try {
         // Use shared MongoClient for usage stats and auth
         this.mongoClient = await getMongoClient();
@@ -130,8 +140,6 @@ export class BotClient {
             : undefined,
           process.env.NODE_ENV !== "production" ? "auth_dev_" : undefined,
         );
-
-        const { version } = await fetchLatestBaileysVersion();
 
         const { state } = this.authState;
 
