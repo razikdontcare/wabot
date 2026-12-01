@@ -222,9 +222,9 @@ export class BotClient {
           const shouldReconnect = !isPermanentLogout;
 
           log.warn(
-            "Connection closed due to ",
+            "Connection closed due to %s (statusCode=%s), reconnection status: %s",
             lastDisconnect?.error?.message,
-            ", reconnection status: ",
+            statusCode ?? "unknown",
             shouldReconnect ? "will reconnect" : "permanent disconnect",
           );
 
