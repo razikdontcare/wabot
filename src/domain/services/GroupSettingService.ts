@@ -11,6 +11,9 @@ export interface GroupSetting {
   freeGamesEnabled?: boolean;
   freeGamesEnabledAt?: Date;
   freeGamesEnabledBy?: string;
+  gempaAlertEnabled?: boolean;
+  gempaAlertEnabledAt?: Date;
+  gempaAlertEnabledBy?: string;
 }
 
 export class GroupSettingService {
@@ -64,6 +67,33 @@ export class GroupSettingService {
   async getFreeGamesEnabledGroups(): Promise<string[]> {
     const groups = await this.collection
       .find({ freeGamesEnabled: true })
+      .project({ group: 1 })
+      .toArray();
+    return groups.map((item) => item.group);
+  }
+
+  async setGempaAlertEnabled(
+    group: string,
+    enabled: boolean,
+    by?: string,
+  ): Promise<void> {
+    if (enabled) {
+      await this.set(group, {
+        gempaAlertEnabled: true,
+        gempaAlertEnabledAt: new Date(),
+        gempaAlertEnabledBy: by,
+      });
+      return;
+    }
+
+    await this.set(group, {
+      gempaAlertEnabled: false,
+    });
+  }
+
+  async getGempaAlertEnabledGroups(): Promise<string[]> {
+    const groups = await this.collection
+      .find({ gempaAlertEnabled: true })
       .project({ group: 1 })
       .toArray();
     return groups.map((item) => item.group);

@@ -445,13 +445,23 @@ export async function web_fetch(
       const chunks: Uint8Array[] = [];
 
       if (response.body) {
-        for await (const chunk of response.body) {
-          chunks.push(chunk as Uint8Array);
-          size += (chunk as Uint8Array).length;
-          if (size > MAX_SIZE) {
-            log.warn(`Response exceeded 5MB size cap. Truncating stream.`);
-            break;
+        const reader = response.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              size += value.length;
+              if (size > MAX_SIZE) {
+                log.warn(`Response exceeded 5MB size cap. Truncating stream.`);
+                await reader.cancel();
+                break;
+              }
+            }
           }
+        } finally {
+          reader.releaseLock();
         }
       }
 

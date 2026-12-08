@@ -146,6 +146,9 @@ export class BotClient {
           { remoteJid: 1, id: 1 },
           { unique: true }
         ).catch(err => log.error("Failed to create messages unique index:", err));
+        await db.collection("messages").createIndex(
+          { remoteJid: 1, createdAt: -1 }
+        ).catch(err => log.error("Failed to create messages chat index:", err));
 
         this.authState = await useMongoDBAuthState(
           // process.env.MONGO_URI!,
@@ -313,6 +316,7 @@ export class BotClient {
             scheduleVIPCleanup,
             scheduleReminderCheck,
             scheduleFreeGamesNotification,
+            scheduleGempaNotification,
           } = await import("../../infrastructure/config/scheduler.js");
           scheduleVIPCleanup();
           log.info("VIP cleanup scheduler initialized");
@@ -324,6 +328,10 @@ export class BotClient {
           // Initialize free games notifier
           scheduleFreeGamesNotification();
           log.info("Free games notifier initialized");
+
+          // Initialize BMKG gempa notifier
+          scheduleGempaNotification();
+          log.info("BMKG gempa notifier initialized");
         }
       });
 

@@ -63,6 +63,10 @@ import {
   write_file,
 } from "../../shared/utils/ai_tools.js";
 import {
+  createNativeFeatureTools,
+  NATIVE_FEATURE_TOOL_EMOJIS,
+} from "../../shared/utils/ai_feature_tools.js";
+import {
   AI_PERSONALITIES,
   getKnownUsersForPersonality,
   loadPersonalityPrompt,
@@ -127,6 +131,7 @@ const TOOL_EMOJIS: Record<string, string> = {
   send_group_message: "📢",
   web_fetch: "🌐",
   execute_bot_command: "⚙️",
+  ...NATIVE_FEATURE_TOOL_EMOJIS,
 };
 
 // Tracks in-flight AI generations per `${jid}:${user}` for steering & !ai cancel.
@@ -818,6 +823,8 @@ You have identified a research-heavy request. Follow these steps for maximum acc
             inputSchema: z.object({}),
             execute: async () => new Date().toString(),
           }),
+          // Native feature tools (deferred behind tool_search so base prompt stays lean)
+          ...createNativeFeatureTools(jid && sock ? { jid, sock } : undefined),
           // Admin-only tools (all deferred behind tool_search to save prompt tokens)
           ...(isPrivilegedUser
             ? {

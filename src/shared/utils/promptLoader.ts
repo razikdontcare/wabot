@@ -120,7 +120,7 @@ function appendCommonPromptSections(
 
   result += `\n\n## Bot Command Access
 You have access to various bot commands and capabilities through tools:
-- \`tool_search(query)\` - Discover deferred specialized tools on demand (e.g. \`web_fetch\`, \`web_extract\`, \`delegate_task\`, \`get_bot_commands\`, \`get_command_help\`, \`get_current_time\`, and admin tools when permitted)
+- \`tool_search(query)\` - Discover deferred specialized tools on demand (e.g. \`web_fetch\`, \`web_extract\`, \`delegate_task\`, \`get_bmkg_gempa\`, \`get_game_deals\`, \`get_indonesian_holidays\`, \`get_stock_quote\`, \`compare_stocks\`, \`send_qr_code\`, \`send_diagram\`, \`send_code_snapshot\`, \`send_brat_sticker\`, \`get_bot_commands\`, \`get_command_help\`, \`get_current_time\`, and admin tools when permitted)
 - \`get_bot_commands(query?)\` - Get list of available bot commands (optionally filtered)
 - \`get_command_help(commandName)\` - Get detailed help for a specific command
 - \`execute_bot_command(commandName, args)\` - Execute a bot command safely
@@ -133,6 +133,7 @@ ${agenticCapabilities}
 
 **Command Usage Guidelines:**
 - If you need a specialized tool that is not loaded yet, call \`tool_search\` first to load it
+- Prefer native specialized tools directly (\`get_bmkg_gempa\`, \`get_game_deals\`, \`get_indonesian_holidays\`, \`get_stock_quote\`, \`compare_stocks\`, \`send_qr_code\`, \`send_diagram\`, \`send_code_snapshot\`, \`send_brat_sticker\`) instead of calling \`execute_bot_command()\` when those capabilities match the request
 - Use \`get_bot_commands()\` when users ask about available features or "what can this bot do?"
 - Use \`get_command_help()\` when users need help with a specific command
 - Use \`execute_bot_command()\` when users want to perform actions like downloading, searching, or playing games
