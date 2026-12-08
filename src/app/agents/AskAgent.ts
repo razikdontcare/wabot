@@ -6,7 +6,7 @@ export function createAskAgent(
   instructions: string,
   tools: ConstructorParameters<typeof ToolLoopAgent>[0]["tools"],
   stopWhenSteps = 10,
-  isResearch = false,
+  _isResearch = false,
 ) {
   return new ToolLoopAgent({
     id: "ask-ai-agent",
@@ -14,16 +14,6 @@ export function createAskAgent(
     instructions,
     tools,
     stopWhen: stepCountIs(stopWhenSteps),
-    providerOptions:
-      route.provider === "google"
-        ? {
-            google: {
-              thinkingConfig: {
-                thinkingLevel: isResearch ? "on" : "minimal",
-              },
-            },
-          }
-        : undefined,
   });
 }
 

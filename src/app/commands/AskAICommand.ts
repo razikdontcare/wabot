@@ -3,9 +3,12 @@ import { CommandInfo, CommandInterface } from "../handlers/CommandInterface.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
+  AI_MODEL_KEYS,
+  AI_MODELS,
   BotConfig,
   log,
-  type AIProviderPreference,
+  resolveAIModelKey,
+  type AIModelKey,
 } from "../../infrastructure/config/config.js";
 import { getMongoClient } from "../../infrastructure/config/mongo.js";
 import { getUserRolesConsideringAlt } from "../../shared/utils/userRoles.js";
@@ -60,6 +63,8 @@ interface AICompletionResult {
   sentTexts: string[];
 }
 
+const AI_MODEL_USAGE_OPTIONS = `${AI_MODEL_KEYS.join("|")}|default`;
+
 export class AskAICommand extends CommandInterface {
   static commandInfo: CommandInfo = {
     name: "ai",
@@ -70,8 +75,8 @@ export class AskAICommand extends CommandInterface {
 • ${BotConfig.prefix}ai <pertanyaan> — Tanyakan sesuatu kepada AI
 • ${BotConfig.prefix}ai status — Lihat status sesi percakapan
 • ${BotConfig.prefix}ai end — Akhiri sesi percakapan
-• ${BotConfig.prefix}ai provider — Lihat preferensi provider AI Anda
-• ${BotConfig.prefix}ai provider <groq|google|openrouter|deepseek|auto|default> — Atur provider AI Anda
+• ${BotConfig.prefix}ai model — Lihat model AI aktif dan daftar model
+• ${BotConfig.prefix}ai model <${AI_MODEL_USAGE_OPTIONS}> — Ganti model AI (alias: ${BotConfig.prefix}ai provider)
 • ${BotConfig.prefix}ai personality — Lihat personality AI Anda
 • ${BotConfig.prefix}ai personality <nexa|luna|default> — Ganti personality AI
 • ${BotConfig.prefix}ai help — Tampilkan bantuan ini
@@ -80,7 +85,7 @@ export class AskAICommand extends CommandInterface {
 • Setiap pengguna memiliki sesi percakapan pribadi
 • Sesi otomatis berakhir setelah 10 menit tidak aktif
 • AI akan mengingat konteks percakapan selama sesi berlangsung
-• Jika input berupa gambar, model vision (DeepSeek/Gemini) langsung membacanya
+• Jika input berupa gambar, model aktif langsung membacanya
 
 👑 *VIP Members:* Unlimited uses tanpa cooldown!
 
@@ -128,8 +133,9 @@ export class AskAICommand extends CommandInterface {
           await this.handleEndCommand(user, jid, sock);
           return;
 
+        case "model":
         case "provider":
-          await this.handleProviderCommand(user, jid, sock, args.slice(1));
+          await this.handleModelCommand(user, jid, sock, args.slice(1));
           return;
 
         case "personality":
@@ -225,7 +231,7 @@ export class AskAICommand extends CommandInterface {
       }
 
       // Get AI response with conversation context and group context
-      const userProviderPreference = await this.getUserProviderPreference(user);
+      const userModelPreference = await this.getUserModelPreference(user);
       const userPersonalityPreference =
         await this.getUserPersonalityPreference(user);
 
@@ -254,7 +260,7 @@ export class AskAICommand extends CommandInterface {
         sock,
         msg,
         imageInput,
-        userProviderPreference,
+        userModelPreference,
         userPersonalityPreference,
         profileGraphContext,
       );
@@ -305,7 +311,7 @@ export class AskAICommand extends CommandInterface {
     sock?: WebSocketInfo,
     msg?: proto.IWebMessageInfo,
     imageInput?: AIImageInput | null,
-    userProviderPreference?: AIProviderPreference | null,
+    userModelPreference?: AIModelKey | null,
     userPersonalityPreference?: AIPersonality | null,
     profileGraphContext?: string,
   ): Promise<AICompletionResult> {
@@ -335,7 +341,7 @@ export class AskAICommand extends CommandInterface {
           jid,
           isGroupChat,
           activePersonality,
-          providerPreference: userProviderPreference || null,
+          modelPreference: userModelPreference || null,
           userRoles,
         });
 
@@ -355,11 +361,9 @@ export class AskAICommand extends CommandInterface {
       const lastUserMessage =
         conversationHistory.findLast((m) => m.role === "user")?.content || "";
 
-      // Vision-capable providers (DeepSeek, Gemini) read the image directly;
-      // a text-only provider is only used when no vision key is configured.
       const route = this.providerRouter.getRoutedModel({
         requiresMultimodal: Boolean(imageInput),
-        preferredProvider: userProviderPreference || undefined,
+        preferredModel: userModelPreference || undefined,
       });
 
       let finalSystemPrompt = base_prompt;
@@ -370,7 +374,7 @@ export class AskAICommand extends CommandInterface {
       if (imageInput && !route.supportsMultimodal) {
         finalSystemPrompt += `\n\n### IMAGE ATTACHED BUT NOT PROCESSABLE\n` +
           `The user attached an image, but the active model (${route.provider}/${route.modelId}) cannot read images.\n` +
-          `Tell the user briefly that the current AI provider cannot process images and that they can switch provider (DeepSeek or Google) to get the image analyzed. Then answer any text part of their request.`;
+          `Tell the user briefly that the current AI model cannot process images, then answer any text part of their request.`;
       }
 
       if (profileGraphContext) {
@@ -967,7 +971,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
     jid?: string;
     isGroupChat: boolean;
     activePersonality: AIPersonality;
-    providerPreference: AIProviderPreference | null;
+    modelPreference: AIModelKey | null;
     userRoles: string[];
   }): string {
     const lines = ["Runtime user context:"];
@@ -985,7 +989,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
 
     lines.push(`- Active personality: ${input.activePersonality}`);
     lines.push(
-      `- AI provider preference: ${input.providerPreference || "default bot"}`,
+      `- AI model preference: ${input.modelPreference ? `${input.modelPreference} (${AI_MODELS[input.modelPreference]})` : `default (${AI_MODELS[BotConfig.aiDefaultModel]})`}`,
     );
 
     if (input.userRoles.length > 0) {
@@ -1047,14 +1051,14 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       .toLowerCase();
   }
 
-  private async getUserProviderPreference(
+  private async getUserModelPreference(
     user: string,
-  ): Promise<AIProviderPreference | null> {
+  ): Promise<AIModelKey | null> {
     try {
       const preferenceService = await this.getUserPreferenceService();
-      return await preferenceService.getAIProviderPreference(user);
+      return await preferenceService.getAIModelPreference(user);
     } catch (error) {
-      log.error("Failed to load user AI provider preference:", error);
+      log.error("Failed to load user AI model preference:", error);
       return null;
     }
   }
@@ -1071,49 +1075,44 @@ You have identified a research-heavy request. Follow these steps for maximum acc
     }
   }
 
-  private async handleProviderCommand(
+  private async handleModelCommand(
     user: string,
     jid: string,
     sock: WebSocketInfo,
     args: string[],
   ): Promise<void> {
-    const requested = args[0]?.toLowerCase();
+    const requested = args[0]?.trim().toLowerCase();
+    const defaultModelKey = BotConfig.aiDefaultModel;
+    const defaultModelId = AI_MODELS[defaultModelKey];
 
-    if (!requested || requested === "status") {
-      const userPreference = await this.getUserProviderPreference(user);
-      const effectivePreference = userPreference || BotConfig.aiProvider;
-      let textRouteText = "tidak tersedia";
+    if (!requested || requested === "status" || requested === "list") {
+      const userPreference = await this.getUserModelPreference(user);
+      const effectiveModelKey = userPreference || defaultModelKey;
+      let activeRouteText = "tidak tersedia (SUMOPOD_API_KEY belum diatur)";
       try {
-        const textRoute = this.providerRouter.getRoutedModel({
-          preferredProvider: effectivePreference,
+        const route = this.providerRouter.getRoutedModel({
+          preferredModel: effectiveModelKey,
         });
-        textRouteText = `${textRoute.provider} (${textRoute.modelId})`;
+        activeRouteText = `${route.provider} (${route.modelId})`;
       } catch {
-        textRouteText = "tidak tersedia (API key provider belum diatur)";
+        activeRouteText = "tidak tersedia (SUMOPOD_API_KEY belum diatur)";
       }
 
-      let imageRouteText = "tidak tersedia (API key DeepSeek/Gemini belum diatur)";
-      try {
-        const imageRoute = this.providerRouter.getRoutedModel({
-          preferredProvider: effectivePreference,
-          requiresMultimodal: true,
-        });
-        if (imageRoute.supportsMultimodal) {
-          imageRouteText = `${imageRoute.provider} (${imageRoute.modelId})`;
-        }
-      } catch {
-        imageRouteText =
-          "tidak tersedia (API key DeepSeek/Gemini belum diatur)";
-      }
+      const modelList = (Object.entries(AI_MODELS) as [AIModelKey, string][])
+        .map(
+          ([key, id]) =>
+            `  - \`${key}\` → ${id}${key === defaultModelKey ? " _(default)_" : ""}`,
+        )
+        .join("\n");
 
       await sock.sendMessage(jid, {
         text:
-          `*AI Provider Anda*\n\n` +
-          `• Preferensi pribadi: ${userPreference || "default bot"}\n` +
-          `• Default bot: ${BotConfig.aiProvider}\n` +
-          `• Rute teks aktif: ${textRouteText}\n` +
-          `• Rute gambar aktif: ${imageRouteText}\n\n` +
-          `Gunakan ${BotConfig.prefix}ai provider <groq|google|openrouter|deepseek|auto|default> untuk mengubah preferensi.`,
+          `*AI Model Anda*\n\n` +
+          `• Preferensi pribadi: ${userPreference ? `${userPreference} (${AI_MODELS[userPreference]})` : "default bot"}\n` +
+          `• Default bot: ${defaultModelKey} (${defaultModelId})\n` +
+          `• Rute aktif (teks & gambar): ${activeRouteText}\n\n` +
+          `*Model tersedia:*\n${modelList}\n\n` +
+          `Gunakan ${BotConfig.prefix}ai model <${AI_MODEL_USAGE_OPTIONS}> untuk mengubah model.`,
       });
       return;
     }
@@ -1122,62 +1121,57 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       const preferenceService = await this.getUserPreferenceService();
 
       if (requested === "default" || requested === "reset") {
-        await preferenceService.clearAIProviderPreference(user);
+        await preferenceService.clearAIModelPreference(user);
 
-        const textRoute = this.providerRouter.getRoutedModel({
-          preferredProvider: BotConfig.aiProvider,
-        });
+        let routeLine = `Model aktif: ${defaultModelKey} (${defaultModelId}).`;
+        try {
+          const route = this.providerRouter.getRoutedModel({
+            preferredModel: defaultModelKey,
+          });
+          routeLine = `Rute aktif: ${route.provider} (${route.modelId}).`;
+        } catch {
+          routeLine = `Model default: ${defaultModelKey} (${defaultModelId}) (SUMOPOD_API_KEY belum diatur).`;
+        }
 
         await sock.sendMessage(jid, {
           text:
-            `✅ Preferensi AI provider Anda direset ke default bot (${BotConfig.aiProvider}).\n` +
-            `Rute teks saat ini: ${textRoute.provider} (${textRoute.modelId}).`,
+            `✅ Preferensi model AI Anda direset ke default bot (${defaultModelKey}).\n` +
+            routeLine,
         });
         return;
       }
 
-      if (
-        requested !== "groq" &&
-        requested !== "google" &&
-        requested !== "openrouter" &&
-        requested !== "deepseek" &&
-        requested !== "auto"
-      ) {
+      const resolvedModelKey = resolveAIModelKey(requested);
+      if (!resolvedModelKey) {
         await sock.sendMessage(jid, {
           text:
-            `❌ Provider tidak valid: ${requested}\n` +
-            `Gunakan: ${BotConfig.prefix}ai provider <groq|google|openrouter|deepseek|auto|default>`,
+            `❌ Model tidak valid: ${requested}\n` +
+            `Gunakan: ${BotConfig.prefix}ai model <${AI_MODEL_USAGE_OPTIONS}>`,
         });
         return;
       }
 
+      await preferenceService.setAIModelPreference(user, resolvedModelKey);
 
-
-      await preferenceService.setAIProviderPreference(
-        user,
-        requested as AIProviderPreference,
-      );
-
-      const textRoute = this.providerRouter.getRoutedModel({
-        preferredProvider: requested,
-      });
-
-      const fallbackNote =
-        requested !== "auto" && textRoute.provider !== requested
-          ? `\nCatatan: provider ${requested} belum siap (API key tidak tersedia), jadi sistem fallback ke ${textRoute.provider}.`
-          : "";
+      let routeLine = `Model aktif: ${resolvedModelKey} (${AI_MODELS[resolvedModelKey]}).`;
+      try {
+        const route = this.providerRouter.getRoutedModel({
+          preferredModel: resolvedModelKey,
+        });
+        routeLine = `Rute aktif (teks & gambar): ${route.provider} (${route.modelId}).`;
+      } catch {
+        routeLine = `Model diset ke ${AI_MODELS[resolvedModelKey]} (catatan: SUMOPOD_API_KEY belum diatur).`;
+      }
 
       await sock.sendMessage(jid, {
         text:
-          `✅ Preferensi AI provider Anda diset ke *${requested}*.\n` +
-          `Rute teks saat ini: ${textRoute.provider} (${textRoute.modelId}).\n` +
-          `Untuk input gambar, dipakai model vision (DeepSeek/Gemini) bila API key-nya tersedia.` +
-          fallbackNote,
+          `✅ Preferensi model AI Anda diset ke *${resolvedModelKey}*.\n` +
+          routeLine,
       });
     } catch (error) {
-      log.error("Failed to update user AI provider preference:", error);
+      log.error("Failed to update user AI model preference:", error);
       await sock.sendMessage(jid, {
-        text: "Terjadi kesalahan saat menyimpan preferensi provider AI.",
+        text: "Terjadi kesalahan saat menyimpan preferensi model AI.",
       });
     }
   }

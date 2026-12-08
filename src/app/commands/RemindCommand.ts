@@ -270,16 +270,6 @@ export class RemindCommand extends CommandInterface {
           "Kembalikan hasil sesuai schema.",
         temperature: 0,
         maxOutputTokens: 220,
-        providerOptions:
-          route.provider === "google"
-            ? {
-                google: {
-                  thinkingConfig: {
-                    thinkingLevel: "minimal",
-                  },
-                },
-              }
-            : undefined,
       });
 
       const parsedOutput = result.output;
