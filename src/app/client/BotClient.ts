@@ -8,6 +8,7 @@ import {
   isJidBroadcast,
   makeWASocket,
   proto,
+  type SocketConfig,
 } from "baileys";
 import { CommandHandler } from "../handlers/CommandHandler.js";
 import { handleStickerAudioReply } from "../handlers/stickerAudioReplies.js";
@@ -20,7 +21,6 @@ import {
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { Boom } from "@hapi/boom";
 import { useMongoDBAuthState } from "../../infrastructure/config/auth.js";
-import MAIN_LOGGER from "baileys/lib/Utils/logger.js";
 import {
   closeMongoClient,
   getMongoClient,
@@ -44,8 +44,21 @@ import("../../api.js")
     // API module not available, continue without broadcasting
   });
 
-const logger = MAIN_LOGGER.child({});
-logger.level = "silent";
+const createSilentLogger = (): SocketConfig["logger"] => {
+  const noop = () => {};
+  const silentLogger: SocketConfig["logger"] = {
+    level: "silent",
+    child: () => silentLogger,
+    trace: noop,
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+  };
+  return silentLogger;
+};
+
+const logger = createSilentLogger();
 
 // Maximum number of reconnection attempts
 const MAX_RECONNECT_ATTEMPTS = 5;
@@ -178,8 +191,19 @@ export class BotClient {
                   ? `${BotConfig.sessionName}_dev`
                   : BotConfig.sessionName;
                 const db = activeClient.db(dbName);
+                const filter: {
+                  remoteJid: string;
+                  id: string;
+                  fromMe?: boolean;
+                } = {
+                  remoteJid: key.remoteJid,
+                  id: key.id,
+                };
+                if (typeof key.fromMe === "boolean") {
+                  filter.fromMe = key.fromMe;
+                }
                 const doc = await db.collection("messages").findOne(
-                  { remoteJid: key.remoteJid, id: key.id },
+                  filter,
                   { promoteBuffers: true },
                 );
                 return (doc?.message as proto.IMessage) || undefined;
@@ -603,6 +627,7 @@ export class BotClient {
         {
           $set: {
             message: m.message,
+            fromMe: Boolean(m.key.fromMe),
             participant: m.key.participant || m.key.remoteJid,
             timestamp: m.messageTimestamp,
             createdAt: new Date()

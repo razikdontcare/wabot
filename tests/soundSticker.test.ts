@@ -5,7 +5,6 @@ import { expect, it } from "bun:test";
 import { proto } from "baileys";
 import { BSON } from "mongodb";
 import webpmux from "node-webpmux";
-import protobuf from "protobufjs/minimal.js";
 import type { WebSocketInfo } from "../src/shared/types/types.js";
 import { installSoundStickerEncoder, sendSoundSticker } from "../src/shared/utils/soundSticker.js";
 import { addExif, createAnimatedSticker, extractStickerAudio } from "../src/shared/utils/stickerProcessor.js";
@@ -58,16 +57,6 @@ it("encodes the sound-sticker envelope inside a linked-device message", () => {
     envelope,
   ]));
 });
-
-function readBytesField(input: Uint8Array, number: number): Uint8Array {
-  const reader = protobuf.Reader.create(input);
-  while (reader.pos < reader.len) {
-    const tag = reader.uint32();
-    if ((tag >>> 3) === number && (tag & 7) === 2) return reader.bytes();
-    reader.skipType(tag & 7);
-  }
-  throw new Error(`Missing length-delimited protobuf field ${number}`);
-}
 
 function makeVideoFixture(withAudio: boolean): Buffer {
   return execFileSync("ffmpeg", [
@@ -144,10 +133,11 @@ it("relays a video with identical frames as an animated sticker with matching Op
   if (!sent || !stored) throw new Error("Expected a relayed message and its retry copy");
   const saved = BSON.deserialize(BSON.serialize({ message: stored }), { promoteBuffers: true });
   expect(proto.Message.encode(saved.message).finish()).toEqual(sent);
-  const stickerWire = readBytesField(readBytesField(readBytesField(sent, 134), 1), 26);
-  const audioMetadata = proto.Message.AudioMessage.decode(readBytesField(stickerWire, 26));
-  expect(audioMetadata.mimetype).toBe("audio/ogg; codecs=opus");
-  expect(audioMetadata.seconds).toBe(10);
-  expect(Buffer.from(audioMetadata.fileSha256).toString("base64")).toBe(hash);
-  expect(proto.Message.StickerMessage.decode(stickerWire).directPath).toBe("/sticker");
+  const decodedSticker = proto.Message.decode(sent).audioStickerMessage?.message?.stickerMessage;
+  const audioMetadata = decodedSticker?.audioMessage;
+  expect(decodedSticker?.directPath).toBe("/sticker");
+  expect(decodedSticker?.premium).toBe(0);
+  expect(audioMetadata?.mimetype).toBe("audio/ogg; codecs=opus");
+  expect(audioMetadata?.seconds).toBe(10);
+  expect(Buffer.from(audioMetadata!.fileSha256!).toString("base64")).toBe(hash);
 }, 15_000);
