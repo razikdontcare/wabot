@@ -12,7 +12,16 @@ declare module 'node-webpmux' {
 
         static getEmptyImage(): Promise<Image>;
 
-        static generateFrame(options: { img?: Image; path?: string; buffer?: Buffer }): Promise<any>;
+        static generateFrame(options: {
+            img?: Image;
+            path?: string;
+            buffer?: Buffer;
+            x?: number;
+            y?: number;
+            delay?: number;
+            blend?: boolean;
+            dispose?: boolean;
+        }): Promise<any>;
 
         static save(path: string | null, options: any): Promise<Buffer>;
 

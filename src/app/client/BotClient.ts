@@ -29,6 +29,7 @@ import NodeCache from "node-cache";
 import { setCommandHandler } from "../../shared/utils/ai_tools.js";
 import { installSoundStickerEncoder } from "../../shared/utils/soundSticker.js";
 import { isTrackedAIMessageId } from "../../shared/utils/aiReplyTracker.js";
+import { rememberPushName } from "../../shared/utils/pushNameStore.js";
 
 // Import the broadcast function
 
@@ -336,6 +337,25 @@ export class BotClient {
       });
 
       this.sock.ev.on("creds.update", this.authState.saveCreds);
+
+      // Keep contact pushNames/notify names cached for both PN & LID identities
+      const cacheContacts = (
+        contacts: Array<{
+          id?: string;
+          lid?: string;
+          notify?: string;
+          name?: string;
+        }>,
+      ) => {
+        for (const c of contacts) {
+          const displayName = c.notify?.trim() || c.name?.trim();
+          if (displayName) {
+            rememberPushName([c.id, c.lid], displayName);
+          }
+        }
+      };
+      this.sock.ev.on("contacts.upsert", cacheContacts);
+      this.sock.ev.on("contacts.update", cacheContacts);
 
       this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
         try {
@@ -694,6 +714,17 @@ export class BotClient {
 
   private async saveMessageToDb(m: proto.IWebMessageInfo) {
     if (!m.message || !m.key || !m.key.remoteJid || !m.key.id) return;
+    const keyExtra = m.key as {
+      participantAlt?: string;
+      remoteJidAlt?: string;
+    };
+    const pushName = m.pushName?.trim() || undefined;
+    if (pushName && !m.key.fromMe) {
+      const senderIds = m.key.remoteJid.endsWith("@g.us")
+        ? [m.key.participant, keyExtra.participantAlt]
+        : [m.key.remoteJid, keyExtra.remoteJidAlt];
+      rememberPushName(senderIds, pushName);
+    }
     try {
       const activeClient = await getMongoClient();
       const dbName = process.env.NODE_ENV !== "production"
@@ -708,6 +739,7 @@ export class BotClient {
             message: m.message,
             fromMe: Boolean(m.key.fromMe),
             participant: m.key.participant || m.key.remoteJid,
+            ...(pushName ? { pushName } : {}),
             timestamp: m.messageTimestamp,
             createdAt: new Date()
           }

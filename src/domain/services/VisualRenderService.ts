@@ -3,11 +3,7 @@ import QRCode from "qrcode";
 import jsQRImport, { type QRCode as JsQrResult } from "jsqr";
 import hljs from "highlight.js";
 import axios from "axios";
-import { spawn } from "child_process";
-import { promises as fs } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-import { randomUUID } from "crypto";
+import webpmux from "node-webpmux";
 import {
   escapeXml,
   MONO_FONT_STACK,
@@ -170,6 +166,17 @@ export async function renderQuoteChatPng(
 // 2. Brat Generator (!brat static + animated)
 // ============================================================================
 
+function estimateBratWordUnits(word: string): number {
+  let units = 0;
+  for (const ch of word) {
+    if ("mwMW@%".includes(ch)) units += 0.94;
+    else if ("iljtfI.,!':;|1".includes(ch)) units += 0.38;
+    else if ("r".includes(ch)) units += 0.44;
+    else units += 0.66;
+  }
+  return Math.max(0.5, units);
+}
+
 export async function renderBratPng(text: string): Promise<Buffer> {
   const cleaned = text.trim().toLowerCase().slice(0, 180);
   const size = 512;
@@ -218,11 +225,21 @@ export async function renderBratPng(text: string): Promise<Buffer> {
     }
   }
 
-  // Ensure longest line never overflows the inner width
+  // Ensure every line fits with a guaranteed minimum word-gap (0.45 * fontSize) so wide glyphs (m/w) never collide
   const innerW = size - pad * 2;
-  const longestChars = Math.max(...lines.map((l) => l.length), 1);
-  const maxFittingFont = Math.floor((innerW / (longestChars * 0.56)) * 1.04);
-  fontSize = Math.min(fontSize, Math.max(26, maxFittingFont));
+  const minWordGapUnits = 0.45;
+  let maxLineUnits = 1;
+  for (const line of lines) {
+    const words = line.split(/\s+/).filter(Boolean);
+    const wordsUnits = words.reduce(
+      (sum, w) => sum + estimateBratWordUnits(w),
+      0,
+    );
+    const totalUnits = wordsUnits + Math.max(0, words.length - 1) * minWordGapUnits;
+    if (totalUnits > maxLineUnits) maxLineUnits = totalUnits;
+  }
+  const maxFittingFont = Math.floor((innerW / maxLineUnits) * 0.96);
+  fontSize = Math.min(fontSize, Math.max(24, maxFittingFont));
 
   const lineHeight = Math.round(fontSize * 1.12);
   const totalHeight = lines.length * lineHeight;
@@ -248,11 +265,13 @@ export async function renderBratPng(text: string): Promise<Buffer> {
         ].join("\n    ");
       }
 
-      // 3+ words: distribute outer words to left/right margins and inner words proportionally by char length
-      const charUnit = fontSize * 0.54;
-      const wordWidths = words.map((w) => w.length * charUnit);
+      // 3+ words: distribute outer words to left/right margins and inner words proportionally by estimated glyph width
+      const wordWidths = words.map((w) => estimateBratWordUnits(w) * fontSize);
       const totalTextW = wordWidths.reduce((a, b) => a + b, 0);
-      const gapSpace = Math.max(8, (innerW - totalTextW) / (words.length - 1));
+      const gapSpace = Math.max(
+        fontSize * 0.35,
+        (innerW - totalTextW) / (words.length - 1),
+      );
       let cursorX = pad;
 
       return words
@@ -292,83 +311,44 @@ export async function renderBratAnimatedSticker(text: string): Promise<Buffer> {
   const words = text.trim().split(/\s+/).filter(Boolean).slice(0, 18);
   if (words.length <= 1) {
     const png = await renderBratPng(text);
-    const webp = await sharp(png).webp({ quality: 85 }).toBuffer();
+    const webp = await sharp(png).webp({ quality: 82 }).toBuffer();
     const withExif = await addExif(webp, "Brat Sticker", BotConfig.name);
     return Buffer.from(withExif);
   }
 
-  const workDir = join(tmpdir(), `brat-${randomUUID()}`);
-  await fs.mkdir(workDir, { recursive: true });
-  const listPath = join(workDir, "frames.txt");
-  const outPath = join(workDir, "out.webp");
-
-  try {
-    const concatLines: string[] = [];
-    for (let i = 0; i < words.length; i++) {
-      const partial = words.slice(0, i + 1).join(" ");
-      const framePng = await renderBratPng(partial);
-      const framePath = join(workDir, `frame_${String(i).padStart(2, "0")}.png`);
-      await fs.writeFile(framePath, framePng);
-      const duration = i === words.length - 1 ? 1.5 : 0.42;
-      concatLines.push(`file '${framePath.replace(/\\/g, "/")}'`);
-      concatLines.push(`duration ${duration}`);
-    }
-    // ffmpeg concat demuxer requires repeating the final file without duration
-    const lastFrame = join(
-      workDir,
-      `frame_${String(words.length - 1).padStart(2, "0")}.png`,
-    );
-    concatLines.push(`file '${lastFrame.replace(/\\/g, "/")}'`);
-    await fs.writeFile(listPath, concatLines.join("\n"), "utf-8");
-
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn("ffmpeg", [
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        listPath,
-        "-vf",
-        "scale=512:512:flags=lanczos,format=rgba",
-        "-c:v",
-        "libwebp",
-        "-lossless",
-        "0",
-        "-compression_level",
-        "4",
-        "-q:v",
-        "75",
-        "-loop",
-        "0",
-        "-an",
-        outPath,
-      ]);
-      let stderr = "";
-      proc.stderr.on("data", (d) => {
-        stderr += String(d);
-      });
-      proc.on("error", reject);
-      proc.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg brat failed (${code}): ${stderr.slice(-300)}`));
-      });
+  // Mux directly with node-webpmux for exact frame count (no duplicate tail frame) and exact ms delays
+  const frames = [];
+  for (let i = 0; i < words.length; i++) {
+    const partial = words.slice(0, i + 1).join(" ");
+    const framePng = await renderBratPng(partial);
+    const frameWebp = await sharp(framePng).webp({ quality: 78 }).toBuffer();
+    const delay = i === words.length - 1 ? 1600 : 420;
+    const frame = await webpmux.Image.generateFrame({
+      buffer: frameWebp,
+      delay,
+      blend: false,
+      dispose: false,
     });
-
-    const rawWebp = await fs.readFile(outPath);
-    const normalized = normalizeStickerWebp(rawWebp, true);
-    const withExif = await addExif(
-      normalized,
-      "Brat Sticker",
-      BotConfig.name,
-      undefined,
-      true,
-    );
-    return Buffer.from(withExif);
-  } finally {
-    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    frames.push(frame);
   }
+
+  const rawAnimWebp = await webpmux.Image.save(null, {
+    frames,
+    width: 512,
+    height: 512,
+    bgColor: [138, 206, 0, 255],
+    loops: 0,
+  });
+
+  const normalized = normalizeStickerWebp(rawAnimWebp, true);
+  const withExif = await addExif(
+    normalized,
+    "Brat Sticker",
+    BotConfig.name,
+    undefined,
+    true,
+  );
+  return Buffer.from(withExif);
 }
 
 // ============================================================================
@@ -863,9 +843,47 @@ export function normalizeDiagramType(raw?: string): DiagramType | null {
   return null;
 }
 
+export interface DiagramRenderOptions {
+  /** Keep transparent PNG background instead of flattening onto solid white. */
+  transparent?: boolean;
+}
+
+export async function finalizeDiagramPng(
+  rawPng: Buffer,
+  options?: DiagramRenderOptions,
+): Promise<Buffer> {
+  const transparent = Boolean(options?.transparent);
+  if (transparent) {
+    return sharp(rawPng)
+      .ensureAlpha()
+      .extend({
+        top: 24,
+        bottom: 24,
+        left: 24,
+        right: 24,
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      })
+      .png()
+      .toBuffer();
+  }
+
+  return sharp(rawPng)
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .extend({
+      top: 32,
+      bottom: 32,
+      left: 32,
+      right: 32,
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+    })
+    .png()
+    .toBuffer();
+}
+
 export async function renderDiagramPng(
   source: string,
   diagramType: DiagramType = "mermaid",
+  options?: DiagramRenderOptions,
 ): Promise<Buffer> {
   const cleaned = source.trim();
   if (!cleaned) {
@@ -884,17 +902,7 @@ export async function renderDiagramPng(
     );
     const buf = Buffer.from(resp.data);
     if (buf.length > 100) {
-      // Ensure comfortable white margin around diagram
-      return sharp(buf)
-        .extend({
-          top: 24,
-          bottom: 24,
-          left: 24,
-          right: 24,
-          background: { r: 255, g: 255, b: 255, alpha: 1 },
-        })
-        .png()
-        .toBuffer();
+      return finalizeDiagramPng(buf, options);
     }
   } catch (krokiErr) {
     if (diagramType !== "mermaid") {
@@ -904,13 +912,16 @@ export async function renderDiagramPng(
     }
     // Fallback to mermaid.ink for Mermaid diagrams
     const encoded = Buffer.from(cleaned, "utf-8").toString("base64url");
+    const bgParam = options?.transparent ? "" : "&bgColor=ffffff";
     try {
       const resp = await axios.get<ArrayBuffer>(
-        `https://mermaid.ink/img/${encoded}?type=png&bgColor=ffffff`,
+        `https://mermaid.ink/img/${encoded}?type=png${bgParam}`,
         { responseType: "arraybuffer", timeout: 15000 },
       );
       const buf = Buffer.from(resp.data);
-      if (buf.length > 100) return buf;
+      if (buf.length > 100) {
+        return finalizeDiagramPng(buf, options);
+      }
     } catch {
       throw new Error(
         `Gagal merender diagram Mermaid (${krokiErr instanceof Error ? krokiErr.message : "syntax/network error"}). Cek kembali sintaks Mermaid kamu.`,

@@ -5,6 +5,7 @@ import { BotConfig, log } from "../../infrastructure/config/config.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import { getQuotedContext } from "../../shared/utils/mediaHelper.js";
+import { resolveSenderDisplayName } from "../../shared/utils/pushNameStore.js";
 import { renderQuoteChatPng } from "../../domain/services/VisualRenderService.js";
 import { addExif, createSticker } from "../../shared/utils/stickerProcessor.js";
 
@@ -76,19 +77,23 @@ ${BotConfig.prefix}qc --light --img Halo dunia!`,
       return;
     }
 
+    const isUsingQuotedAuthor = Boolean(quoted && textTokens.length === 0);
     const targetJid =
-      quoted && textTokens.length === 0 && quoted.participant
+      isUsingQuotedAuthor && quoted?.participant
         ? quoted.participant
         : user;
 
-    let authorName = customName || "";
-    if (!authorName) {
-      if (quoted && textTokens.length === 0 && quoted.participant) {
-        authorName = quoted.participant.split("@")[0];
-      } else {
-        authorName = msg.pushName || user.split("@")[0] || "User";
-      }
-    }
+    const authorName =
+      customName ||
+      (await resolveSenderDisplayName({
+        targetJid,
+        chatJid: jid,
+        currentUserJid: user,
+        currentMsg: msg,
+        sock,
+        quotedStanzaId: isUsingQuotedAuthor ? quoted?.stanzaId : undefined,
+        quotedIsFromBot: isUsingQuotedAuthor && !quoted?.participant,
+      }));
 
     let avatarBuffer: Buffer | null = null;
     if (!customName) {

@@ -4,9 +4,11 @@ import { loadBuiltinCommands } from "../src/shared/utils/commandLoader.js";
 import {
   decodeQrFromImage,
   extractDominantPalette,
+  finalizeDiagramPng,
   generateQrPng,
   normalizeDiagramType,
   normalizeQrEcLevel,
+  renderBratAnimatedSticker,
   renderBratPng,
   renderCodeSnapshotPng,
   renderPaletteCardPng,
@@ -45,6 +47,11 @@ import {
   parseVttToPlainText,
 } from "../src/app/commands/TldrCommand.js";
 import { createNativeFeatureTools } from "../src/shared/utils/ai_feature_tools.js";
+import {
+  clearPushNameCacheForTests,
+  rememberPushName,
+  resolveSenderDisplayName,
+} from "../src/shared/utils/pushNameStore.js";
 import type { WebSocketInfo } from "../src/shared/types/types.js";
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -132,12 +139,34 @@ describe("VisualRenderService (PNG & QR roundtrip)", () => {
     expect(isPngBuffer(lightPng)).toBe(true);
   });
 
-  test("renders Brat 512x512 PNG", async () => {
-    const png = await renderBratPng("ngoding sampe pagi");
+  test("renders Brat 512x512 PNG and animated WebP with exact frame count & ms delays", async () => {
+    const png = await renderBratPng("lorem ipsum dolor");
     expect(isPngBuffer(png)).toBe(true);
     const meta = await sharp(png).metadata();
     expect(meta.width).toBe(512);
     expect(meta.height).toBe(512);
+
+    const animWebp = await renderBratAnimatedSticker("lorem ipsum dolor sit amet");
+    expect(animWebp.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(animWebp.subarray(8, 12).toString("ascii")).toBe("WEBP");
+
+    // Parse ANMF chunks to assert exact 5 frames and exact ms durations (no trailing 40ms frame)
+    const durations: number[] = [];
+    let offset = 12;
+    while (offset + 8 <= animWebp.length) {
+      const fourCC = animWebp.subarray(offset, offset + 4).toString("ascii");
+      const size = animWebp.readUInt32LE(offset + 4);
+      if (fourCC === "ANMF" && offset + 8 + 15 <= animWebp.length) {
+        const p = offset + 8;
+        // Bytes 12..14 of ANMF payload store 24-bit LE frame duration in ms
+        const ms =
+          animWebp[p + 12] | (animWebp[p + 13] << 8) | (animWebp[p + 14] << 16);
+        durations.push(ms);
+      }
+      offset += 8 + size + (size % 2);
+    }
+
+    expect(durations).toEqual([420, 420, 420, 420, 1600]);
   });
 
   test("extracts dominant colors and renders palette swatch card", async () => {
@@ -168,12 +197,42 @@ describe("VisualRenderService (PNG & QR roundtrip)", () => {
     expect(isPngBuffer(png)).toBe(true);
   });
 
-  test("normalizes diagram types", () => {
+  test("normalizes diagram types and flattens transparent diagrams to solid white unless transparent=true", async () => {
     expect(normalizeDiagramType("mermaid")).toBe("mermaid");
     expect(normalizeDiagramType("puml")).toBe("plantuml");
     expect(normalizeDiagramType("dot")).toBe("graphviz");
     expect(normalizeDiagramType("d2")).toBe("d2");
     expect(normalizeDiagramType("unknown")).toBeNull();
+
+    // Transparent 20x20 PNG with a single dark line in the middle
+    const transparentRaw = await sharp(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><line x1="0" y1="10" x2="20" y2="10" stroke="#000" stroke-width="2"/></svg>`,
+      ),
+    )
+      .png()
+      .toBuffer();
+
+    const flattened = await finalizeDiagramPng(transparentRaw);
+    const flatMeta = await sharp(flattened).metadata();
+    expect(flatMeta.hasAlpha).toBe(false);
+    // Corner pixel of flattened interior should be solid white (255, 255, 255)
+    const flatPixel = await sharp(flattened)
+      .extract({ left: 32, top: 32, width: 1, height: 1 })
+      .raw()
+      .toBuffer();
+    expect([flatPixel[0], flatPixel[1], flatPixel[2]]).toEqual([255, 255, 255]);
+
+    const keptTransparent = await finalizeDiagramPng(transparentRaw, {
+      transparent: true,
+    });
+    const transMeta = await sharp(keptTransparent).metadata();
+    expect(transMeta.hasAlpha).toBe(true);
+    const transPixel = await sharp(keptTransparent)
+      .extract({ left: 24, top: 24, width: 1, height: 1 })
+      .raw()
+      .toBuffer();
+    expect(transPixel[3]).toBe(0);
   });
 
   test("tokenizes messages for wordcloud and renders PNG", async () => {
@@ -371,5 +430,54 @@ describe("Native AI Feature Tools", () => {
       "send_diagram",
       "send_qr_code",
     ]);
+  });
+});
+
+describe("pushNameStore (!qc display name resolution)", () => {
+  test("prioritizes cached pushName over raw LID when replying to a user", async () => {
+    clearPushNameCacheForTests();
+    rememberPushName(["105819471351918@lid"], "Raka Pratama");
+
+    const fakeSock = {
+      user: { id: "628000@s.whatsapp.net" },
+      groupMetadata: async () => ({ participants: [] }),
+    } as unknown as WebSocketInfo;
+
+    const resolved = await resolveSenderDisplayName({
+      targetJid: "105819471351918:12@lid",
+      chatJid: "120363@g.us",
+      currentUserJid: "628999@s.whatsapp.net",
+      currentMsg: { key: {}, pushName: "Pengirim Lain" },
+      sock: fakeSock,
+    });
+
+    expect(resolved).toBe("Raka Pratama");
+  });
+
+  test("resolves pushName via groupMetadata linked PN/LID when LID itself is not cached", async () => {
+    clearPushNameCacheForTests();
+    rememberPushName(["628123456789@s.whatsapp.net"], "Sinta");
+
+    const fakeSock = {
+      user: { id: "628000@s.whatsapp.net" },
+      groupMetadata: async () => ({
+        participants: [
+          {
+            id: "105819471351918@lid",
+            phoneNumber: "628123456789@s.whatsapp.net",
+          },
+        ],
+      }),
+    } as unknown as WebSocketInfo;
+
+    const resolved = await resolveSenderDisplayName({
+      targetJid: "105819471351918@lid",
+      chatJid: "120363@g.us",
+      currentUserJid: "628999@s.whatsapp.net",
+      currentMsg: { key: {}, pushName: "Pengirim Lain" },
+      sock: fakeSock,
+    });
+
+    expect(resolved).toBe("Sinta");
   });
 });
