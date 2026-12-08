@@ -128,13 +128,13 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `src/infrastructure/config/mongo.ts` | Atomic MongoDB client connection management | `getMongoClient`, `isMongoConnected`, `getActiveMongoClient` | #infra | #infra |
 | `src/infrastructure/config/mongoCommandStore.ts` | Mongo implementation of `CommandStore` (`bot_commands` collection, lazy client access, unique name index) | `MongoCommandStore` | #infra | #config |
 | `src/infrastructure/config/scheduler.ts` | Initializes cron jobs | `scheduleVIPCleanup`, etc. | #infra | #bot |
-| `src/infrastructure/web/adminConsoleCommandsBody.ts` | Admin console Commands section markup | `ADMIN_CONSOLE_COMMANDS_BODY` | #infra | #web |
-| `src/infrastructure/web/adminConsoleCommandsStyles.ts` | Admin console Commands section stylesheet string | `ADMIN_CONSOLE_COMMANDS_STYLES` | #infra | #web |
-| `src/infrastructure/web/adminConsoleCommandsScript.ts` | Admin console Commands client logic (self-contained IIFE; `textContent` only) | `ADMIN_CONSOLE_COMMANDS_SCRIPT` | #infra | #web |
-| `src/infrastructure/web/adminConsolePage.ts` | HTML rendering for admin dashboard | `renderAdminConsoleHtml` | #infra | #web |
-| `src/infrastructure/web/adminConsoleBody.ts` | Admin console body markup | `ADMIN_CONSOLE_BODY` | #infra | #web |
-| `src/infrastructure/web/adminConsoleStyles.ts` | Admin console stylesheet string | `ADMIN_CONSOLE_STYLES` | #infra | #web |
-| `src/infrastructure/web/adminConsoleScript.ts` | Admin console client logic | `ADMIN_CONSOLE_SCRIPT` | #infra | #web |
+| `src/infrastructure/web/adminConsoleCommandsBody.ts` | Admin console Commands section markup (toolbar, registry table, and slide-over create/edit drawer) | `ADMIN_CONSOLE_COMMANDS_BODY` | #infra | #web |
+| `src/infrastructure/web/adminConsoleCommandsStyles.ts` | Admin console Commands section & slide-over drawer stylesheet string | `ADMIN_CONSOLE_COMMANDS_STYLES` | #infra | #web |
+| `src/infrastructure/web/adminConsoleCommandsScript.ts` | Admin console Commands client logic (self-contained IIFE; `textContent` only; supports Escape & backdrop drawer close) | `ADMIN_CONSOLE_COMMANDS_SCRIPT` | #infra | #web |
+| `src/infrastructure/web/adminConsolePage.ts` | HTML rendering for admin dashboard (Fraunces + Manrope + JetBrains Mono, zero-flash Light/Dark theme bootstrap) | `renderAdminConsoleHtml` | #infra | #web |
+| `src/infrastructure/web/adminConsoleBody.ts` | Admin console App Shell markup (left navigation rail, mobile drawer, summary strip, tabbed workspace panels, tactile switches) | `ADMIN_CONSOLE_BODY` | #infra | #web |
+| `src/infrastructure/web/adminConsoleStyles.ts` | Admin console stylesheet string (editorial Light + obsidian Dark theme tokens, responsive rail/drawer, hairline layout) | `ADMIN_CONSOLE_STYLES` | #infra | #web |
+| `src/infrastructure/web/adminConsoleScript.ts` | Admin console client logic (hash-synced tab views, mobile drawer, Light/Dark theme persistence, SSE QR/log streams, config/roles/analytics APIs) | `ADMIN_CONSOLE_SCRIPT` | #infra | #web |
 | `src/infrastructure/web/commandRoutes.ts` | Hono routes for command management (list/create/update/delete/reset) behind Basic Auth | `registerCommandRoutes`, `toPublicCommandView`, `PublicCommandView` | #infra | #web |
 
 ### Shared Layer & Root
@@ -303,3 +303,4 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **2026-12-09** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Added `font-noto-emoji` + `fc-cache -f` to `Dockerfile` and `'Noto Color Emoji'` fallback to `svgHelper.ts` font stacks so emojis render cleanly in `!qc`, `!brat`, and other SVG→PNG outputs on Alpine Docker.
 - **2026-12-09** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Fixed transparent `!diagram` PNGs turning black in WhatsApp by flattening onto solid white by default (`finalizeDiagramPng`), and added `--nobg`/`--transparent` and `--doc`/`--file` options to both `DiagramCommand` and the `send_diagram` native AI tool.
 - **2026-12-09** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Fixed `!brat` word spacing collision on wide glyphs (`m`/`w`) using per-character width estimation with a guaranteed inter-word gap, and replaced `ffmpeg concat` in `renderBratAnimatedSticker` with direct `node-webpmux` frame muxing for exact frame counts and exact ms delays (`420ms` + `1600ms` final frame, eliminating the duplicate 40ms tail frame).
+- **2026-12-09** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Redesigned the `/admin` web console into a focused editorial operations shell (`adminConsolePage/Body/Styles/Script` + `adminConsoleCommands*`) with a collapsible left navigation rail + mobile drawer, hash-synced single-view workspace tabs, slide-over command editor drawer (`Escape`/backdrop close), tactile toggle switches, Light/Dark theme persistence, and floating toast notifications while keeping all existing API routes, `textContent`-only safety, and 34/34 `adminConsole.test.ts` assertions passing.

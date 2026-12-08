@@ -85,7 +85,105 @@ export const ADMIN_CONSOLE_SCRIPT = `(() => {
         clearLogBufferBtn: document.getElementById('clearLogBufferBtn'),
         logsOutput: document.getElementById('logsOutput'),
         logsMeta: document.getElementById('logsMeta'),
+
+        navRail: document.getElementById('navRail'),
+        railBackdrop: document.getElementById('railBackdrop'),
+        openRailBtn: document.getElementById('openRailBtn'),
+        closeRailBtn: document.getElementById('closeRailBtn'),
+        themeToggleBtn: document.getElementById('themeToggleBtn'),
+        themeToggleLabel: document.getElementById('themeToggleLabel'),
+        activeViewTitle: document.getElementById('activeViewTitle'),
+        activeViewSubtitle: document.getElementById('activeViewSubtitle'),
       };
+
+      const VIEW_META = {
+        overview: {
+          title: 'Overview',
+          subtitle: 'Monitor WhatsApp link, pair with QR, and dispatch quick messages.',
+        },
+        operations: {
+          title: 'Health & System',
+          subtitle: 'Inspect runtime process, MongoDB health, active SSE streams, and config snapshot.',
+        },
+        analytics: {
+          title: 'Usage & Games',
+          subtitle: 'Track popular bot commands and top player leaderboards.',
+        },
+        commands: {
+          title: 'Commands',
+          subtitle: 'Create custom text-template commands, tune built-in overrides, or toggle availability live.',
+        },
+        configuration: {
+          title: 'Settings & Roles',
+          subtitle: 'Manage bot behavior, maintenance mode, and admin/moderator/VIP roles.',
+        },
+        logs: {
+          title: 'Live Logs',
+          subtitle: 'Filter recent ring-buffer entries or stream real-time events via SSE.',
+        },
+      };
+
+      function closeMobileRail(restoreFocus) {
+        if (ui.navRail) ui.navRail.classList.remove('is-open');
+        if (ui.railBackdrop) ui.railBackdrop.hidden = true;
+        if (ui.openRailBtn) {
+          ui.openRailBtn.setAttribute('aria-expanded', 'false');
+          if (restoreFocus) ui.openRailBtn.focus();
+        }
+      }
+
+      function openMobileRail() {
+        if (ui.navRail) ui.navRail.classList.add('is-open');
+        if (ui.railBackdrop) ui.railBackdrop.hidden = false;
+        if (ui.openRailBtn) ui.openRailBtn.setAttribute('aria-expanded', 'true');
+      }
+
+      function activateView(rawId, updateHash) {
+        const sectionId = VIEW_META[rawId] ? rawId : 'overview';
+        const panels = document.querySelectorAll('.panel[data-view]');
+        panels.forEach((panel) => {
+          panel.classList.toggle('is-active-view', panel.getAttribute('data-view') === sectionId);
+        });
+
+        const navLinks = document.querySelectorAll('.nav-item[data-section]');
+        navLinks.forEach((link) => {
+          const isMatch = link.getAttribute('data-section') === sectionId;
+          link.classList.toggle('is-active', isMatch);
+          if (isMatch) link.setAttribute('aria-current', 'page');
+          else link.removeAttribute('aria-current');
+        });
+
+        const meta = VIEW_META[sectionId];
+        setText(ui.activeViewTitle, meta.title);
+        setText(ui.activeViewSubtitle, meta.subtitle);
+
+        if (updateHash && window.location.hash !== '#' + sectionId) {
+          window.history.replaceState(null, '', '#' + sectionId);
+        }
+
+        closeMobileRail(false);
+      }
+
+      function syncThemeLabel() {
+        const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+        setText(ui.themeToggleLabel, isDark ? 'Light Mode' : 'Dark Mode');
+      }
+
+      function toggleTheme() {
+        const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+        const next = isDark ? 'light' : 'dark';
+        if (next === 'dark') {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        } else {
+          document.documentElement.removeAttribute('data-theme');
+        }
+        try {
+          localStorage.setItem('admin-console-theme', next);
+        } catch (_) {
+          // Ignore storage restrictions
+        }
+        syncThemeLabel();
+      }
 
       let noticeTimer = 0;
 
@@ -646,6 +744,44 @@ export const ADMIN_CONSOLE_SCRIPT = `(() => {
       }
 
       function bindEvents() {
+        document.querySelectorAll('.nav-item[data-section]').forEach((link) => {
+          link.addEventListener('click', (event) => {
+            event.preventDefault();
+            const target = link.getAttribute('data-section') || 'overview';
+            activateView(target, true);
+          });
+        });
+
+        window.addEventListener('hashchange', () => {
+          const target = (window.location.hash || '').replace(/^#/, '');
+          if (target) activateView(target, false);
+        });
+
+        if (ui.openRailBtn) {
+          ui.openRailBtn.addEventListener('click', openMobileRail);
+        }
+        if (ui.closeRailBtn) {
+          ui.closeRailBtn.addEventListener('click', () => closeMobileRail(true));
+        }
+        if (ui.railBackdrop) {
+          ui.railBackdrop.addEventListener('click', () => closeMobileRail(true));
+        }
+        if (ui.themeToggleBtn) {
+          ui.themeToggleBtn.addEventListener('click', toggleTheme);
+        }
+
+        window.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && ui.navRail && ui.navRail.classList.contains('is-open')) {
+            closeMobileRail(true);
+          }
+        });
+
+        if (ui.leaderboardGame) {
+          ui.leaderboardGame.addEventListener('change', () => {
+            loadLeaderboard().catch((error) => showNotice(error.message, 'error'));
+          });
+        }
+
         if (ui.refreshAllBtn) {
           ui.refreshAllBtn.addEventListener('click', async () => {
             try {
@@ -850,6 +986,9 @@ export const ADMIN_CONSOLE_SCRIPT = `(() => {
       }
 
       async function bootstrap() {
+        syncThemeLabel();
+        const initialSection = (window.location.hash || '').replace(/^#/, '') || 'overview';
+        activateView(initialSection, false);
         bindEvents();
 
         try {
