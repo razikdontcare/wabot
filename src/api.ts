@@ -45,7 +45,8 @@ import { ADMIN_CONSOLE_STYLES } from "./infrastructure/web/adminConsoleStyles.js
 import { registerCommandRoutes } from "./infrastructure/web/commandRoutes.js";
 import { isMongoConnected } from "./infrastructure/config/mongo.js";
 import QRCode from "qrcode";
-import { createReadStream } from "fs";
+import { createReadStream, promises as fs } from "fs";
+import { Readable } from "stream";
 import { randomUUID } from "crypto";
 import { z } from "zod";
 import {
@@ -53,28 +54,14 @@ import {
   startCleanupSchedule,
 } from "./shared/utils/publicDownloadStore.js";
 
-const app = new Hono();
-
-// Basic Auth Configuration
-const API_USERNAME = process.env.API_USERNAME || "admin";
-const API_PASSWORD = process.env.API_PASSWORD || "admin123";
-const authMiddleware = basicAuth({
-  username: API_USERNAME,
-  password: API_PASSWORD,
-});
-
-// Apply basic auth middleware to all API and admin routes
-app.use("/api/*", authMiddleware);
-app.use("/admin", authMiddleware);
-app.use("/admin/*", authMiddleware);
-
-// Admin command management (create/edit/disable/reset/delete commands)
-registerCommandRoutes(app);
-
-// Store SSE connections for QR code updates
+// Store SSE connections for QR code and log updates
 interface SSEConnection {
   controller: ReadableStreamDefaultController;
   send: (data: unknown) => void;
+}
+
+interface QRStreamConnection extends SSEConnection {
+  keepAliveTimer: NodeJS.Timeout;
 }
 
 interface LogStreamConnection extends SSEConnection {
@@ -82,8 +69,103 @@ interface LogStreamConnection extends SSEConnection {
   keepAliveTimer: NodeJS.Timeout;
 }
 
-const qrConnections = new Set<SSEConnection>();
+const qrConnections = new Set<QRStreamConnection>();
 const logConnections = new Set<LogStreamConnection>();
+
+function cleanupQrConnection(connection: QRStreamConnection): void {
+  if (!qrConnections.has(connection)) return;
+  qrConnections.delete(connection);
+  clearInterval(connection.keepAliveTimer);
+}
+
+// Function to broadcast QR updates to all SSE connections
+export function broadcastQRUpdate(
+  type: "new_qr" | "connected" | "disconnected",
+  data?: Record<string, unknown>,
+) {
+  const message = {
+    type,
+    timestamp: Date.now(),
+    ...data,
+  };
+
+  qrConnections.forEach((connection) => {
+    connection.send(message);
+  });
+}
+
+export function getActiveStreamCounts(): { qr: number; logs: number } {
+  return {
+    qr: qrConnections.size,
+    logs: logConnections.size,
+  };
+}
+
+function sanitizeDownloadFilename(raw: string): string {
+  const cleaned = raw.replace(/[\r\n"\\]/g, "_").trim();
+  return cleaned || "download";
+}
+
+function parseByteRange(
+  rangeHeader: string,
+  fileSize: number,
+): { start: number; end: number } | null {
+  const match = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return null;
+
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return null;
+
+  if (!startStr && endStr) {
+    const suffixLen = Number.parseInt(endStr, 10);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+    const start = Math.max(0, fileSize - suffixLen);
+    return { start, end: fileSize - 1 };
+  }
+
+  const start = Number.parseInt(startStr, 10);
+  const end = endStr ? Number.parseInt(endStr, 10) : fileSize - 1;
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start < 0 ||
+    start >= fileSize ||
+    end < start
+  ) {
+    return null;
+  }
+
+  return { start, end: Math.min(end, fileSize - 1) };
+}
+
+function nodeStreamToWebStream(
+  nodeStream: ReturnType<typeof createReadStream>,
+): ReadableStream<Uint8Array> {
+  const webStream = Readable.toWeb(
+    nodeStream,
+  ) as unknown as ReadableStream<Uint8Array>;
+  const reader = webStream.getReader();
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        nodeStream.destroy();
+        controller.error(error);
+      }
+    },
+    cancel() {
+      reader.cancel().catch(() => {});
+      nodeStream.destroy();
+    },
+  });
+}
 
 interface SocketLike {
   user?: unknown;
@@ -134,7 +216,28 @@ function cleanupLogConnection(connection: LogStreamConnection): void {
   connection.unsubscribe();
 }
 
-app.get("/", (c) => c.redirect("/admin"));
+export interface CreateApiAppOptions {
+  username?: string;
+  password?: string;
+}
+
+export function createApiApp(options?: CreateApiAppOptions): Hono {
+  const app = new Hono();
+
+  // Basic Auth Configuration
+  const username = options?.username ?? process.env.API_USERNAME ?? "admin";
+  const password = options?.password ?? process.env.API_PASSWORD ?? "admin123";
+  const authMiddleware = basicAuth({ username, password });
+
+  // Apply basic auth middleware to all API and admin routes
+  app.use("/api/*", authMiddleware);
+  app.use("/admin", authMiddleware);
+  app.use("/admin/*", authMiddleware);
+
+  // Admin command management (create/edit/disable/reset/delete commands)
+  registerCommandRoutes(app);
+
+  app.get("/", (c) => c.redirect("/admin"));
 app.get("/admin", (c) => c.html(renderAdminConsoleHtml()));
 app.get("/admin/", (c) => c.html(renderAdminConsoleHtml()));
 app.get("/admin/styles.css", () => {
@@ -281,8 +384,7 @@ app.get("/api/logs/stream", async (c) => {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Cache-Control",
+      "X-Accel-Buffering": "no",
     },
   });
 });
@@ -747,28 +849,42 @@ app.get("/api/qr/json", async (c) => {
 
 // REST API: Server-Sent Events for QR code updates
 app.get("/api/qr/stream", async () => {
+  let connectionRef: QRStreamConnection | null = null;
+
   const stream = new ReadableStream({
     start(controller) {
-      // Send initial connection message
       const encoder = new TextEncoder();
-      controller.enqueue(encoder.encode('data: {"type":"connected"}\n\n'));
+      let connection: QRStreamConnection;
 
-      // Store connection for QR updates
-      const connection: SSEConnection = {
-        controller,
-        send: (data: unknown) => {
-          try {
-            controller.enqueue(
-              encoder.encode(`data: ${JSON.stringify(data)}\n\n`),
-            );
-          } catch {
-            // Connection closed, remove from set
-            qrConnections.delete(connection);
-          }
-        },
+      const send = (data: unknown) => {
+        try {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify(data)}\n\n`),
+          );
+        } catch {
+          cleanupQrConnection(connection);
+        }
       };
 
+      const keepAliveTimer = setInterval(() => {
+        try {
+          controller.enqueue(encoder.encode(": keep-alive\n\n"));
+        } catch {
+          cleanupQrConnection(connection);
+        }
+      }, 15000);
+
+      connection = {
+        controller,
+        send,
+        keepAliveTimer,
+      };
+
+      connectionRef = connection;
       qrConnections.add(connection);
+
+      // Send initial connection event
+      send({ type: "connected" });
 
       // Send current QR status
       const botRuntime = asBotRuntime(getBotClient());
@@ -776,7 +892,7 @@ app.get("/api/qr/stream", async () => {
         const qr = botRuntime.currentQR;
         const connected = Boolean(botRuntime.sock?.user);
 
-        connection.send({
+        send({
           type: "status",
           connected,
           hasQR: !!qr,
@@ -785,12 +901,9 @@ app.get("/api/qr/stream", async () => {
       }
     },
     cancel() {
-      // Remove connection when stream is cancelled
-      qrConnections.forEach((conn) => {
-        if (conn.controller === this) {
-          qrConnections.delete(conn);
-        }
-      });
+      if (connectionRef) {
+        cleanupQrConnection(connectionRef);
+      }
     },
   });
 
@@ -799,27 +912,10 @@ app.get("/api/qr/stream", async () => {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Cache-Control",
+      "X-Accel-Buffering": "no",
     },
   });
 });
-
-// Function to broadcast QR updates to all SSE connections
-export function broadcastQRUpdate(
-  type: "new_qr" | "connected" | "disconnected",
-  data?: Record<string, unknown>,
-) {
-  const message = {
-    type,
-    timestamp: Date.now(),
-    ...data,
-  };
-
-  qrConnections.forEach((connection) => {
-    connection.send(message);
-  });
-}
 
 // REST API: Get bot connection status
 app.get("/api/status", async (c) => {
@@ -923,7 +1019,7 @@ app.get("/downloads/:token", async (c) => {
   try {
     const token = c.req.param("token");
 
-    if (!token || typeof token !== "string" || token.length !== 32) {
+    if (!token || !/^[0-9a-f]{32}$/i.test(token)) {
       return c.json({ error: "Invalid token format" }, 400);
     }
 
@@ -939,58 +1035,100 @@ app.get("/downloads/:token", async (c) => {
       );
     }
 
-    // Set response headers for file download
-    c.header("Content-Type", entry.mimeType);
-    c.header("Content-Length", entry.size.toString());
-    c.header("Content-Disposition", `attachment; filename="${entry.filename}"`);
-    c.header("Cache-Control", "no-cache, no-store, must-revalidate");
-    c.header("Pragma", "no-cache");
-    c.header("Expires", "0");
+    let fileSize: number;
+    try {
+      const stat = await fs.stat(entry.filePath);
+      if (!stat.isFile()) {
+        return c.json({ error: "Download file unavailable" }, 404);
+      }
+      fileSize = stat.size;
+    } catch {
+      return c.json({ error: "Download file no longer exists" }, 404);
+    }
 
-    // Use ReadableStream to properly handle file streaming without closing the stream prematurely
-    const readable = createReadStream(entry.filePath);
+    const safeName = sanitizeDownloadFilename(entry.filename);
+    const encodedName = encodeURIComponent(safeName);
+    const baseHeaders: Record<string, string> = {
+      "Content-Type": entry.mimeType,
+      "Content-Disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodedName}`,
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-cache, no-store, must-revalidate",
+      Pragma: "no-cache",
+      Expires: "0",
+    };
 
-    return new Promise((resolve) => {
-      const chunks: Buffer[] = [];
+    const rangeHeader = c.req.header("range");
+    if (rangeHeader && fileSize > 0) {
+      const parsedRange = parseByteRange(rangeHeader, fileSize);
+      if (!parsedRange) {
+        return new Response(null, {
+          status: 416,
+          headers: { "Content-Range": `bytes */${fileSize}` },
+        });
+      }
 
-      readable.on("data", (chunk) => {
-        if (Buffer.isBuffer(chunk)) {
-          chunks.push(chunk);
-        } else {
-          chunks.push(Buffer.from(chunk));
-        }
+      const { start, end } = parsedRange;
+      const chunkLength = end - start + 1;
+      const webStream = nodeStreamToWebStream(
+        createReadStream(entry.filePath, { start, end }),
+      );
+
+      return new Response(webStream, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          "Content-Length": String(chunkLength),
+          "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+        },
       });
+    }
 
-      readable.on("end", () => {
-        resolve(c.body(Buffer.concat(chunks)));
-      });
-
-      readable.on("error", (error) => {
-        readable.destroy();
-        resolve(
-          c.json(
-            { error: "Failed to read file", details: String(error) },
-            500,
-          ),
-        );
-      });
+    const webStream = nodeStreamToWebStream(createReadStream(entry.filePath));
+    return new Response(webStream, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "Content-Length": String(fileSize),
+      },
     });
   } catch (error) {
-    return c.json(
-      { error: "Failed to serve download", details: String(error) },
-      500,
-    );
+    log.error("[api] failed to serve download:", error);
+    return c.json({ error: "Failed to serve download" }, 500);
   }
 });
 
-// Start cleanup scheduler on API startup
-startCleanupSchedule();
+  return app;
+}
 
-serve({
-  fetch: app.fetch,
-  port: process.env.DASHBOARD_PORT
-    ? parseInt(process.env.DASHBOARD_PORT, 10)
-    : 5000,
-});
+let apiServerStarted = false;
+let cleanupTimer: NodeJS.Timeout | null = null;
 
-console.log("API running on port " + (process.env.DASHBOARD_PORT || 5000));
+export function startApiServer(port?: number): Hono {
+  const app = createApiApp();
+  if (apiServerStarted) {
+    return app;
+  }
+  apiServerStarted = true;
+
+  // Start cleanup scheduler on API startup
+  cleanupTimer = startCleanupSchedule();
+  void cleanupTimer;
+
+  const listenPort =
+    port ??
+    (process.env.DASHBOARD_PORT
+      ? parseInt(process.env.DASHBOARD_PORT, 10)
+      : 5000);
+
+  serve({
+    fetch: app.fetch,
+    port: listenPort,
+  });
+
+  console.log("API running on port " + listenPort);
+  return app;
+}
+
+if (import.meta.main) {
+  startApiServer();
+}
