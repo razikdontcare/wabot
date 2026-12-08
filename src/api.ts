@@ -572,6 +572,7 @@ app.get("/api/config", async (c) => {
       sumopodApiKey: config.sumopodApiKey ? "***" : undefined,
       tavilyApiKey: config.tavilyApiKey ? "***" : undefined,
       exaApiKey: config.exaApiKey ? "***" : undefined,
+      saucenaoApiKey: config.saucenaoApiKey ? "***" : undefined,
     };
 
     return c.json(safeConfig);
@@ -590,6 +591,7 @@ app.post("/api/config", async (c) => {
     delete updates.sumopodApiKey;
     delete updates.tavilyApiKey;
     delete updates.exaApiKey;
+    delete updates.saucenaoApiKey;
     delete updates.sessionName;
 
     const success = await configService.updateConfig(updates, "api");

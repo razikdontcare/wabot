@@ -10,10 +10,18 @@ import {
   FreeGamesService,
   GamerPowerGiveaway,
 } from "../../domain/services/FreeGamesService.js";
+import {
+  downloadShakemapBuffer,
+  fetchLatestGempa,
+  formatGempaDetail,
+  getLastAlertedGempaDateTime,
+  setLastAlertedGempaDateTime,
+} from "../../domain/services/GempaService.js";
 import { formatIndonesianDate } from "../../shared/utils/indonesianDateParser.js";
 import { BotClient } from "../../app/client/BotClient.js";
 
 let isFreeGamesSchedulerInitialized = false;
+let isGempaSchedulerInitialized = false;
 let isVIPCleanupSchedulerInitialized = false;
 let isReminderSchedulerInitialized = false;
 let isDailyMorningSchedulerInitialized = false;
@@ -238,6 +246,87 @@ export async function scheduleFreeGamesNotification() {
   });
 
   log.info("Free games notifier scheduled (runs every 30 minutes)");
+}
+
+// BMKG earthquake notifier: Runs every 5 minutes and notifies opted-in groups
+export async function scheduleGempaNotification() {
+  if (isGempaSchedulerInitialized) {
+    log.warn(
+      "Gempa notifier already initialized, skipping duplicate schedule",
+    );
+    return;
+  }
+
+  isGempaSchedulerInitialized = true;
+  let isChecking = false;
+
+  cron.schedule("*/5 * * * *", async () => {
+    if (isChecking) return;
+
+    const sock = getCurrentSocket();
+    if (!sock) return;
+
+    isChecking = true;
+
+    try {
+      const mongoClient = await getMongoClient();
+      const groupSettingService = new GroupSettingService(mongoClient);
+      const targetGroups =
+        await groupSettingService.getGempaAlertEnabledGroups();
+
+      if (targetGroups.length === 0) {
+        return;
+      }
+
+      const latest = await fetchLatestGempa(true);
+      if (!latest?.DateTime) return;
+
+      const lastSeen = await getLastAlertedGempaDateTime();
+
+      // Bootstrap on very first run without spamming old earthquake
+      if (!lastSeen) {
+        await setLastAlertedGempaDateTime(latest.DateTime);
+        log.info(
+          `[Scheduler] Bootstrapped BMKG gempa alert state with ${latest.DateTime}`,
+        );
+        return;
+      }
+
+      if (lastSeen === latest.DateTime) {
+        return;
+      }
+
+      const caption = formatGempaDetail(latest, { isAlert: true });
+      const shakemap = await downloadShakemapBuffer(latest.Shakemap);
+
+      let sentCount = 0;
+      for (const groupJid of targetGroups) {
+        try {
+          if (shakemap) {
+            await sock.sendMessage(groupJid, { image: shakemap, caption });
+          } else {
+            await sock.sendMessage(groupJid, { text: caption });
+          }
+          sentCount++;
+        } catch (error) {
+          log.error(`Failed to send gempa alert to ${groupJid}:`, error);
+        }
+      }
+
+      if (sentCount > 0) {
+        await setLastAlertedGempaDateTime(latest.DateTime);
+        log.info(
+          `[Scheduler] Sent BMKG gempa alert (${latest.DateTime}) to ${sentCount}/${targetGroups.length} group(s)`,
+        );
+      }
+    } catch (error) {
+      log.error("Error in gempa notifier task:", error);
+    } finally {
+      isChecking = false;
+    }
+  });
+
+  log.info("BMKG gempa notifier scheduled (runs every 5 minutes)");
 }
 
 function formatFreeGamesMessage(

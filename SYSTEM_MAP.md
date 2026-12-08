@@ -1,8 +1,8 @@
 # SYSTEM_MAP.md
 
 ## Metadata
-- **map_version**: 1.3.0
-- **last_updated**: 2026-12-08
+- **map_version**: 1.4.0
+- **last_updated**: 2026-12-09
 - **last_updated_by**: agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e
 
 ## Project Overview
@@ -18,6 +18,8 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
   - `mongodb`: Persistence (auth, sessions, config, stats)
   - `ai`, `@ai-sdk/openai-compatible`: AI integration (Sumopod OpenAI-compatible gateway)
   - `sharp`, `jimp`: Image processing
+  - `qrcode`, `jsqr`: QR code generation and decoding
+  - `highlight.js`: Syntax highlighting for local code snapshots
   - `node-cron`: Task scheduling
   - `zod`: Schema validation
 
@@ -30,6 +32,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `AI_MODEL` | Default AI model key or ID (`glm`/`glm-5.3-flash` default, `deepseek`/`deepseek-v4.1-flash-1017:tencent`) |
 | `TAVILY_API_KEY` | API key for Tavily search |
 | `EXA_API_KEY` | API key for Exa search and extract (primary) |
+| `SAUCENAO_API_KEY` | Optional API key for SauceNAO artwork reverse-search in `!sauce` (falls back to free `trace.moe` when unset) |
 | `API_USERNAME` | Username for Hono API basic auth |
 | `API_PASSWORD` | Password for Hono API basic auth |
 | `DASHBOARD_PORT` | Port for the Hono dashboard (default: 5000) |
@@ -61,11 +64,27 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `src/app/handlers/CommandInterface.ts` | Command structure definitions (`commandClass` optional since data-only custom commands have no class) | `CommandInterface`, `CommandInfo` | #app | #bot |
 | `src/app/handlers/DynamicCommand.ts` | Executes an admin-created data-only custom command by rendering its stored `{{placeholder}}` response template (never executes web-supplied code) | `DynamicCommand` | #app | #bot |
 | `src/app/handlers/CooldownManager.ts` | Manages command rate limits | `CooldownManager` | #app | #bot |
+| `src/app/commands/QuoteChatCommand.ts` | `!qc` — Renders dark/light WhatsApp-style quote chat bubble as WebP sticker or PNG | `QuoteChatCommand` | #app | #general |
+| `src/app/commands/BratCommand.ts` | `!brat` — Renders Brat-style text as static/animated WebP sticker (`--anim`) or PNG (`--img`) | `BratCommand` | #app | #general |
+| `src/app/commands/QrCommand.ts` | `!qr` — Generates QR PNG (with optional center logo & `--ec L/M/Q/H` error correction) and decodes QR codes from attached/quoted images | `QrCommand` | #app | #utils |
+| `src/app/commands/PaletteCommand.ts` | `!palette` — Extracts dominant colors (HEX/RGB) from images and renders a swatch PNG card | `PaletteCommand` | #app | #utils |
+| `src/app/commands/CodeSnapshotCommand.ts` | `!code` — Renders syntax-highlighted One Dark macOS code snapshot PNG cards locally | `CodeSnapshotCommand` | #app | #utils |
+| `src/app/commands/DiagramCommand.ts` | `!diagram` — Renders Mermaid, PlantUML, Graphviz, and D2 diagrams to PNG via kroki.io / mermaid.ink | `DiagramCommand` | #app | #utils |
+| `src/app/commands/GempaCommand.ts` | `!gempa` — BMKG latest/recent/felt earthquakes + shakemap PNG and per-group `!gempa alert on/off` | `GempaCommand` | #app | #utils |
+| `src/app/commands/SauceCommand.ts` | `!sauce` — Multi-source anime/artwork reverse image search (SauceNAO + trace.moe) | `SauceCommand` | #app | #utils |
+| `src/app/commands/DiskonCommand.ts` | `!diskon` — PC game deals via CheapShark API with estimated IDR pricing | `DiskonCommand` | #app | #utils |
+| `src/app/commands/LiburCommand.ts` | `!libur` — Indonesian national holidays & next-holiday countdown | `LiburCommand` | #app | #utils |
+| `src/app/commands/AudioFxCommand.ts` | `!audiofx` — Applies FFmpeg audio effects (`bass`, `nightcore`, `slowed`, `8d`, `robot`, `chipmunk`, `deep`, `reverse`, `earrape`) | `AudioFxCommand`, `AUDIO_FX_PRESETS`, `applyAudioEffect` | #app | #utils |
+| `src/app/commands/TrimCommand.ts` | `!trim` — Trims video or audio by timestamp range via FFmpeg | `TrimCommand`, `parseMediaTimestamp`, `formatSecondsClock` | #app | #utils |
+| `src/app/commands/SahamCommand.ts` | `!saham` — Stock/crypto/IHSG quote and local PNG price chart via Yahoo Finance | `SahamCommand` | #app | #utils |
+| `src/app/commands/CompareCommand.ts` | `!compare` — Multi-ticker normalized % performance comparison chart PNG (2–5 tickers) | `CompareCommand` | #app | #utils |
+| `src/app/commands/WordCloudCommand.ts` | `!wordcloud` — Generates chat word cloud PNG from MongoDB `messages` (Group & DM, 1d–7d, `@user`) | `WordCloudCommand`, `tokenizeForWordCloud` | #app | #general |
+| `src/app/commands/TldrCommand.ts` | `!tldr` — AI summarizer for web URLs, YouTube transcripts (`yt-dlp`), quoted text, and PDF/TXT docs | `TldrCommand`, `isYouTubeUrl`, `extractFirstUrl`, `parseVttToPlainText` | #app | #ai |
 
 ### Domain Layer
 | Path | Purpose | Exports | #layer | #domain |
 | :--- | :--- | :--- | :--- | :--- |
-| `src/domain/services/AIConversationService.ts` | Manages AI chat history and context | `AIConversationService` | #domain | #ai |
+| `src/domain/services/AIConversationService.ts` | Manages AI chat history scoped per `${jid}:${user}` (30 min TTL) with background auto-summarization | `AIConversationService`, `buildConversationSessionKey`, `AIMessage`, `AIConversationSession` | #domain | #ai |
 | `src/domain/services/AIProviderRouterService.ts` | Routes AI requests to Sumopod OpenAI-compatible models (`glm-5.3-flash` default, `deepseek-v4.1-flash-1017:tencent`) | `AIProviderRouterService`, `AIProviderName`, `AIProviderRoute` | #domain | #ai |
 | `src/domain/services/AIResponseService.ts` | Generates AI responses | `AIResponseService` | #domain | #ai |
 | `src/domain/services/BotConfigService.ts` | Manages dynamic bot configuration in DB | `BotConfigService` | #domain | #config |
@@ -75,7 +94,13 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `src/domain/services/CommandUsageService.ts` | Tracks command usage statistics | `CommandUsageService` | #domain | #stats |
 | `src/domain/services/FreeGamesService.ts` | Checks and notifies about free games | `FreeGamesService` | #domain | #games |
 | `src/domain/services/GameLeaderboardService.ts` | Manages game leaderboards | `GameLeaderboardService` | #domain | #games |
-| `src/domain/services/GroupSettingService.ts` | Manages group-specific settings | `GroupSettingService` | #domain | #bot |
+| `src/domain/services/GroupSettingService.ts` | Manages group-specific settings (including opt-in `freeGamesEnabled` and `gempaAlertEnabled` notifications) | `GroupSettingService` | #domain | #bot |
+| `src/domain/services/GempaService.ts` | Fetches & formats BMKG TEWS earthquake data, shakemap images, and Mongo-backed alert dedupe state | `fetchLatestGempa`, `fetchRecentGempaList`, `fetchFeltGempaList`, `downloadShakemapBuffer`, `formatGempaDetail`, `formatGempaList`, `getLastAlertedGempaDateTime`, `setLastAlertedGempaDateTime` | #domain | #utils |
+| `src/domain/services/GameDealsService.ts` | CheapShark PC game deals lookup with cached store map and USD→IDR estimate | `searchGameDeals`, `formatGameDealsMessage`, `getUsdToIdrRate` | #domain | #utils |
+| `src/domain/services/HolidayService.ts` | Indonesian national holiday lookup with primary/fallback APIs, 24 h cache, and Jakarta countdown | `fetchIndonesianHolidays`, `formatHolidayResponse`, `getJakartaTodayIso`, `daysBetweenIsoDates`, `formatIndonesianHolidayDate` | #domain | #utils |
+| `src/domain/services/FinanceService.ts` | Yahoo Finance chart fetcher with IDX/US/crypto/IHSG symbol resolution and SVG→PNG stock/compare charts | `fetchStockSeries`, `buildCandidateSymbols`, `parseStockRange`, `renderStockChartPng`, `renderCompareChartPng`, `formatStockSummary`, `formatCompareSummary` | #domain | #utils |
+| `src/domain/services/SauceService.ts` | Multi-source reverse image search via SauceNAO (optional key) and trace.moe with fallback links | `searchImageSauce`, `searchTraceMoe`, `searchSauceNao`, `formatSauceResult` | #domain | #utils |
+| `src/domain/services/VisualRenderService.ts` | Pure-TS + `sharp` SVG→PNG/WebP renderers for `!qc`, `!brat` (static/anim), `!qr` (logo & EC levels), `!palette`, `!code`, `!diagram`, and `!wordcloud` | `renderQuoteChatPng`, `renderBratPng`, `renderBratAnimatedSticker`, `generateQrPng`, `normalizeQrEcLevel`, `decodeQrFromImage`, `extractDominantPalette`, `renderPaletteCardPng`, `renderCodeSnapshotPng`, `renderDiagramPng`, `normalizeDiagramType`, `renderWordCloudPng` | #domain | #utils |
 | `src/domain/services/HangmanGameService.ts` | Logic for Hangman game | `HangmanGameService` | #domain | #games |
 | `src/domain/services/IGRSService.ts` | Integration with IGRS (game ratings) | `IGRSService` | #domain | #games |
 | `src/domain/services/ReminderService.ts` | Manages user reminders | `ReminderService` | #domain | #utils |
@@ -120,14 +145,22 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `src/shared/logger/logger.ts` | Custom logging with buffer and redaction | `Logger`, `logBuffer` | #shared | #utils |
 | `src/shared/types/types.ts` | Common TypeScript types | `Session`, `WebSocketInfo` | #shared | #types |
 | `src/shared/utils/ai_tools.ts` | Consolidated helper and agent tools for AI interactions (filesystem, command exec, web search, web fetch, web extract) | `setCommandHandler`, `get_bot_commands`, `get_command_help`, `execute_bot_command`, `send_chat_message`, `reply_chat_message`, `send_chat_media`, `web_search`, `web_extract`, `list_files`, `read_file`, `write_file`, `delete_file`, `read_memory`, `update_memory`, `exec_command`, `web_fetch` | #shared | #ai |
+| `src/shared/utils/ai_feature_tools.ts` | Native deferred AI tools (`get_bmkg_gempa`, `get_game_deals`, `get_indonesian_holidays`, `get_stock_quote`, `compare_stocks`, `send_qr_code`, `send_diagram`, `send_code_snapshot`, `send_brat_sticker`) wired directly into `AskAICommand` | `createNativeFeatureTools`, `NATIVE_FEATURE_TOOL_EMOJIS`, `NativeToolChatContext` | #shared | #ai |
+| `src/shared/utils/mediaHelper.ts` | Shared media download (direct/quoted), quoted text/context extraction, and group/bot admin checks | `downloadMediaFromMessageOrQuote`, `getQuotedContext`, `extractPlainTextFromMessage`, `getContextInfo`, `isGroupAdminOrBotAdmin`, `DEFAULT_MAX_MEDIA_BYTES` | #shared | #utils |
+| `src/shared/utils/svgHelper.ts` | XML escaping, text wrapping, single-quoted font stacks, and `sharp` SVG→PNG rendering | `escapeXml`, `wrapTextLines`, `renderSvgToPng`, `SANS_FONT_STACK`, `MONO_FONT_STACK` | #shared | #utils |
 | `src/shared/utils/ai_agent_tools.ts` | [DELETED 2026-06-16] Filesystem, execution and web tools for AI agents | N/A | #shared | #ai |
-| `src/shared/utils/whatsapp_formatter.ts` | Formats standard Markdown to WhatsApp-compatible markup | `formatResponseForWhatsApp` | #shared | #utils |
+| `src/shared/utils/whatsapp_formatter.ts` | Formats standard Markdown (protecting code blocks/inline code and converting tables) to WhatsApp styling and splits long replies cleanly | `formatResponseForWhatsApp`, `splitWhatsAppMessage` | #shared | #utils |
+| `src/shared/utils/aiReplyTracker.ts` | Tracks AI-sent WhatsApp message IDs (24 h TTL) for reply-to-bot continuation in DM and groups | `trackAIMessageId`, `isTrackedAIMessageId`, `clearTrackedAIMessagesForTests` | #shared | #ai |
+| `src/shared/utils/documentExtractor.ts` | Extracts text from text/code files and PDFs (`unpdf`, <= 2 MB, <= 15k chars) for AI prompts | `MAX_AI_DOCUMENT_BYTES`, `MAX_AI_DOCUMENT_CHARS`, `isSupportedAIDocument`, `extractTextFromDocumentBuffer` | #shared | #ai |
 | `src/shared/utils/ytdlp.ts` | YouTube download utility | `ytdlp` | #shared | #utils |
 | `src/shared/utils/stickerProcessor.ts` | Encodes WebP stickers, converts audio or video to up to 10 seconds of mono Opus, writes pack and sound metadata, and preserves the animation background of reused stickers | `addExif`, `createSticker`, `createAnimatedSticker`, `extractStickerAudio`, `normalizeStickerWebp` | #shared | #utils |
 | `src/shared/utils/soundSticker.ts` | Uploads sticker and audio media through Baileys and adds protobuf wrapper 134 when encoding outbound sound stickers. Uses the shared socket type and app logger | `MAX_SOUND_STICKER_BYTES`, `installSoundStickerEncoder`, `sendSoundSticker` | #shared | #utils |
 | `tests/soundSticker.test.ts` | Verifies sound-sticker wire bytes, linked-device envelopes, standalone audio conversion, media uploads, and BSON retry data using the sticker processor and adapter | N/A | #tests | #utils |
 | `tests/stickerAudioReplies.test.ts` | Checks draft ownership, expiration, and single use through the audio-reply handlers | N/A | #tests | #utils |
 | `tests/aiProviderRouter.test.ts` | Verifies Sumopod OpenAI-compatible URL normalization, model alias resolution, default/selected routing, and missing API key error handling | N/A | #tests | #ai |
+| `tests/whatsappFormatter.test.ts` | Verifies code-block protection, Markdown table conversion, and balanced chunk splitting | N/A | #tests | #utils |
+| `tests/aiHelpers.test.ts` | Verifies AI reply tracking, chat-scoped session keys, and text/PDF document extraction | N/A | #tests | #ai |
+| `tests/newFeatureCommands.test.ts` | Verifies discovery of all 16 new commands, real `sharp` PNG renders, QR encode/decode roundtrip, finance ticker/charts, BMKG/deals/holiday/trim/tldr/wordcloud helpers, and native AI tool registration | N/A | #tests | #utils |
 | `src/shared/utils/sourcePaths.ts` | Resolves worker-only modules from the TypeScript sources (`src/...`) instead of a compiled `dist/` layout | `resolveSourceModule`, `resolveWorkerScriptPath` | #shared | #utils |
 | `src/shared/utils/commandLoader.ts` | Runtime-agnostic discovery of built-in command classes at boot: lists `.ts`/`.js` files (skips `.d.ts`/subdirectories) and dynamically imports each `static commandInfo` (dedupes names, warns on invalid exports) | `selectCommandFiles`, `loadBuiltinCommands` | #shared | #utils |
 | `src/shared/utils/commandTemplates.ts` | Renders and validates admin-managed `{{placeholder}}` response templates (`args`, `arg1`…`arg9`, `user`, `chat`, `prefix`, `botname`, `date`, `time`, `command`) | `COMMAND_TEMPLATE_PLACEHOLDERS`, `renderCommandTemplate`, `validateCommandTemplate`, `CommandTemplateContext` | #shared | #utils |
@@ -202,6 +235,8 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **Custom commands are data, not code**: never execute code supplied from the web console. Custom commands are `{{placeholder}}` text templates validated at save time, and the console renders API strings with `textContent` (never `innerHTML`).
 - **Command names**: lowercase, `^[a-z0-9][a-z0-9_-]{0,31}$`, immutable after creation; aliases (max 5) must be unique across all commands; core names (`games`, `help`, `stop`, `stats`) are reserved. Built-ins are tuned by overrides and restored with reset — never edited in place.
 - **Command API errors**: `400` invalid JSON/validation (including rename attempts on strict PATCH), `404` unknown command, `409` name/alias collision or illegal delete/reset, `503` Mongo store unavailable (built-in commands keep working).
+- **Gotcha (SVG rendering with sharp)**: Inside SVG `font-family="..."` attributes, always use single quotes around font names (see `SANS_FONT_STACK`/`MONO_FONT_STACK` in `svgHelper.ts`) so `librsvg`/`glib` XML parsing never fails on nested double quotes.
+- **Native AI feature tools**: Data and visual generators (`ai_feature_tools.ts`) are registered directly in `AskAICommand` with `deferLoading: true` behind `tool_search` so `!ai` can answer earthquake/holiday/deals/stock queries or send QR/diagrams/code cards/brat stickers without routing through `execute_bot_command`.
 
 ## Data Flow: "!help" Command
 1.  **Ingestion**: `BotClient` receives message via `baileys` socket event.
@@ -256,3 +291,10 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Upgraded `baileys` from `v7.0.0-rc13` to `^7.1.1` (and `jimp` to `^1.6.1`), removed unused dependencies (`@gradio/client`, `mysql-baileys`, `qrcode-terminal`), hardened `BotClient` `getMessage`/`saveMessageToDb` with `fromMe` filtering (`GHSA-mchp-4q3r-rw7m`), replaced internal `baileys/lib/Utils/logger.js` import with a silent `SocketConfig["logger"]`, and replaced the undeclared `protobufjs/minimal.js` import in `tests/soundSticker.test.ts` with `proto.Message.decode`.
 - **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Migrated AI routing from Groq/Google/OpenRouter/DeepSeek SDKs to Sumopod OpenAI-compatible (`@ai-sdk/openai-compatible` v2, base URL `https://ai.sumopod.com/v1`) with `glm-5.3-flash` (default) and `deepseek-v4.1-flash-1017:tencent` (both multimodal), updated `!ai model` (with `!ai provider` alias), redacted `sumopodApiKey` in `/api/config`, and added `tests/aiProviderRouter.test.ts`.
 - **2026-12-08** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Made `resolveAIModelKey`, `AskAICommand` `!ai model` help/usage text, and `tests/aiProviderRouter.test.ts` derive dynamically from `AI_MODELS` in `config.ts` so adding or removing models only requires editing `AI_MODELS`.
+- **2026-12-08** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Added an immediate `"thinking..."` status message in `AskAICommand.getAICompletion` before `agent.generate()`, reusing `statusMsgKey` so tool calls edit it in place and keeping the status message after completion.
+- **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Upgraded `ai` from `6.0.150` to `^7.1.1` and `@ai-sdk/openai-compatible` from `^2.0.96` to `^3.0.100` (`LanguageModelV4`), migrating `stepCountIs` to `isStepCount` in `AskAgent.ts` and `system` to `instructions` in `RemindCommand.ts`, `RpgNarratorService.ts`, and `RpgWorldService.ts`.
+- **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Shipped full `!ai` chat UX overhaul (Priorities 1–3): direct streaming edit on quoted `"thinking..."` bubble, `composing` typing presence + `⏳`/`✅`/`❌`/`🎯` reactions, `experimental_createSteering` mid-turn steering + `!ai cancel`, reply-to-bot continuation (`aiReplyTracker`), chat-isolated 30-min sessions with background auto-summarization, `!ai --deep` / `--riset` strict research trigger, 90s/180s timeouts with 1x automatic fallback to default model (`glm-5.3-flash`) and categorized errors, text/code/PDF document reading (`unpdf` + `documentExtractor`), code-safe WhatsApp formatter with table conversion & `splitWhatsAppMessage`, and `toolSearch` + `deferLoading` on non-core tools.
+- **2026-12-08** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Fixed `formatResponseForWhatsApp` converting WhatsApp single-asterisk `*bold*` into `_italic_`; single `*bold*` is now preserved idempotently alongside Markdown `**bold**` -> `*bold*`.
+- **2026-12-09** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Implemented 16 new Pure-TS/Bun commands (`!qc`, `!brat`, `!qr`, `!palette`, `!code`, `!diagram`, `!gempa` + opt-in 5-min auto-alert scheduler, `!sauce`, `!diskon`, `!libur`, `!audiofx`, `!trim`, `!saham`, `!compare`, `!wordcloud`, `!tldr`), added `jsqr` & `highlight.js`, exposed 9 compatible features directly as deferred native AI tools in `AskAICommand` (`ai_feature_tools.ts`), added `{ remoteJid, createdAt }` index on `messages`, redacted optional `SAUCENAO_API_KEY` in `/api/config`, and added `tests/newFeatureCommands.test.ts`.
+- **2026-12-09** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Redesigned all local SVG→PNG renderers in `FinanceService.ts` and `VisualRenderService.ts` away from generic dark-slate cards to a cohesive editorial print/studio system (archival `#F7F5F0` financial charts with right-aligned Y-axis & direct end-of-line labels, Pantone specimen palette card, restrained 4-tone ink word cloud, obsidian code plate on warm stone mat without purple gradients/traffic lights, unified single-path `!qc` bubbles, framed `!qr` card, and authentic manual-justified `!brat` layout).
+- **2026-12-09** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Added center logo embedding (attached/quoted image + text) and configurable error correction (`--ec L|M|Q|H`, auto-defaulting to `H` with logos) to `!qr`, `VisualRenderService.generateQrPng`, and the `send_qr_code` native AI tool, verified via `jsqr` roundtrip decode test.

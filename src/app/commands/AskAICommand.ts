@@ -17,11 +17,31 @@ import {
   resolveGroup,
   sendGroupText,
 } from "../../shared/utils/groupDirectory.js";
-import { formatResponseForWhatsApp } from "../../shared/utils/whatsapp_formatter.js";
-import { AIConversationService } from "../../domain/services/AIConversationService.js";
+import {
+  formatResponseForWhatsApp,
+  splitWhatsAppMessage,
+} from "../../shared/utils/whatsapp_formatter.js";
+import { trackAIMessageId } from "../../shared/utils/aiReplyTracker.js";
+import {
+  extractTextFromDocumentBuffer,
+  isSupportedAIDocument,
+  MAX_AI_DOCUMENT_BYTES,
+} from "../../shared/utils/documentExtractor.js";
+import {
+  AIConversationService,
+  buildConversationSessionKey,
+  type AIMessage,
+} from "../../domain/services/AIConversationService.js";
 import { AIResponseService } from "../../domain/services/AIResponseService.js";
 import { UserPreferenceService } from "../../domain/services/UserPreferenceService.js";
-import { tool as createTool, type ModelMessage, ToolLoopAgent } from "ai";
+import {
+  experimental_createSteering as createSteering,
+  tool as createTool,
+  toolSearch,
+  type Experimental_Steering as Steering,
+  type ModelMessage,
+  type ToolSet,
+} from "ai";
 import { createAskAgent, runSubagentTask } from "../agents/AskAgent.js";
 import { z } from "zod";
 import { AIProviderRouterService } from "../../domain/services/AIProviderRouterService.js";
@@ -29,7 +49,6 @@ import {
   execute_bot_command,
   get_bot_commands,
   get_command_help,
-  reply_chat_message,
   send_chat_media,
   send_chat_message,
   web_search,
@@ -44,6 +63,10 @@ import {
   write_file,
 } from "../../shared/utils/ai_tools.js";
 import {
+  createNativeFeatureTools,
+  NATIVE_FEATURE_TOOL_EMOJIS,
+} from "../../shared/utils/ai_feature_tools.js";
+import {
   AI_PERSONALITIES,
   getKnownUsersForPersonality,
   loadPersonalityPrompt,
@@ -56,25 +79,83 @@ interface AIImageInput {
   mimeType: string;
 }
 
+interface AIDocumentInput {
+  fileName: string;
+  text: string;
+  truncated: boolean;
+  pageCount?: number;
+}
+
 interface AICompletionResult {
-  /** Final assistant text (may be empty when the reply was sent via a tool). */
+  /** Final assistant text (may be empty when fulfilled purely via a tool). */
   text: string;
   /** Texts that were actually delivered to the chat during this turn. */
   sentTexts: string[];
 }
 
+interface ActiveAIRun {
+  controller: AbortController;
+  steering: Steering;
+  cancelled: boolean;
+}
+
 const AI_MODEL_USAGE_OPTIONS = `${AI_MODEL_KEYS.join("|")}|default`;
+const NORMAL_TIMEOUT_MS = 90_000;
+const DEEP_RESEARCH_TIMEOUT_MS = 180_000;
+const STREAM_EDIT_INTERVAL_MS = 2_000;
+const MAX_WHATSAPP_CHUNK_CHARS = 3_500;
+const SILENT_STATUS_TOOLS = new Set([
+  "send_message",
+  "send_media",
+  "tool_search",
+]);
+
+const TOOL_EMOJIS: Record<string, string> = {
+  update_profile_trait: "👤",
+  delegate_task: "👥",
+  web_search: "🌐",
+  web_extract: "📥",
+  send_message: "📤",
+  send_media: "🖼️",
+  get_bot_commands: "🤖",
+  get_command_help: "❓",
+  get_current_time: "🕒",
+  list_files: "📂",
+  read_file: "📄",
+  write_file: "📝",
+  delete_file: "🗑️",
+  update_memory: "🧠",
+  read_memory: "📖",
+  exec_command: "💻",
+  list_groups: "👥",
+  send_group_message: "📢",
+  web_fetch: "🌐",
+  execute_bot_command: "⚙️",
+  ...NATIVE_FEATURE_TOOL_EMOJIS,
+};
+
+// Tracks in-flight AI generations per `${jid}:${user}` for steering & !ai cancel.
+const activeRuns = new Map<string, ActiveAIRun>();
+
+export function clearActiveAIRunsForTests(): void {
+  for (const run of activeRuns.values()) {
+    run.controller.abort();
+  }
+  activeRuns.clear();
+}
 
 export class AskAICommand extends CommandInterface {
   static commandInfo: CommandInfo = {
     name: "ai",
     aliases: ["ask"],
     description:
-      "Tanyakan sesuatu kepada AI dengan dukungan percakapan multi-turn.",
+      "Tanyakan sesuatu kepada AI dengan dukungan percakapan multi-turn, streaming, gambar & dokumen.",
     helpText: `*Penggunaan:*
 • ${BotConfig.prefix}ai <pertanyaan> — Tanyakan sesuatu kepada AI
-• ${BotConfig.prefix}ai status — Lihat status sesi percakapan
-• ${BotConfig.prefix}ai end — Akhiri sesi percakapan
+• ${BotConfig.prefix}ai --deep <pertanyaan> — Mode riset mendalam (alias: --riset)
+• ${BotConfig.prefix}ai cancel — Batalkan proses AI yang sedang berjalan
+• ${BotConfig.prefix}ai status — Lihat status sesi percakapan di chat ini
+• ${BotConfig.prefix}ai end — Akhiri sesi percakapan di chat ini
 • ${BotConfig.prefix}ai model — Lihat model AI aktif dan daftar model
 • ${BotConfig.prefix}ai model <${AI_MODEL_USAGE_OPTIONS}> — Ganti model AI (alias: ${BotConfig.prefix}ai provider)
 • ${BotConfig.prefix}ai personality — Lihat personality AI Anda
@@ -82,22 +163,23 @@ export class AskAICommand extends CommandInterface {
 • ${BotConfig.prefix}ai help — Tampilkan bantuan ini
 
 *Catatan:*
-• Setiap pengguna memiliki sesi percakapan pribadi
-• Sesi otomatis berakhir setelah 10 menit tidak aktif
-• AI akan mengingat konteks percakapan selama sesi berlangsung
-• Jika input berupa gambar, model aktif langsung membacanya
+• Sesi percakapan terpisah untuk DM dan tiap grup (aktif 30 menit, ringkasan otomatis saat panjang)
+• Balas langsung (reply) pesan AI untuk lanjut ngobrol tanpa mengetik ${BotConfig.prefix}ai
+• Kirim pesan susulan saat AI masih memproses untuk menyetir jawabannya langsung
+• Mendukung input gambar, file teks/kode, dan PDF (maks. 2 MB)
 
 👑 *VIP Members:* Unlimited uses tanpa cooldown!
 
 *Contoh:*
 • ${BotConfig.prefix}ai Siapa kamu?
-• ${BotConfig.prefix}ai status
-• ${BotConfig.prefix}ai end`,
+• ${BotConfig.prefix}ai --deep perbandingan bun dan node 2026
+• ${BotConfig.prefix}ai model deepseek
+• ${BotConfig.prefix}ai cancel`,
     category: "general",
     commandClass: AskAICommand,
     cooldown: 5000,
     maxUses: 10,
-    vipBypassCooldown: true, // VIP users bypass cooldown
+    vipBypassCooldown: true,
   };
 
   private providerRouter = AIProviderRouterService.getInstance();
@@ -110,9 +192,11 @@ export class AskAICommand extends CommandInterface {
     jid: string,
     user: string,
     sock: WebSocketInfo,
-    sessionService: SessionService,
+    _sessionService: SessionService,
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
+    const sessionKey = buildConversationSessionKey(jid, user);
+
     // Handle subcommands
     if (args.length > 0) {
       const subcommand = args[0].toLowerCase();
@@ -126,11 +210,16 @@ export class AskAICommand extends CommandInterface {
           return;
 
         case "status":
-          await this.handleStatusCommand(user, jid, sock);
+          await this.handleStatusCommand(sessionKey, jid, sock);
           return;
 
         case "end":
-          await this.handleEndCommand(user, jid, sock);
+          await this.handleEndCommand(sessionKey, jid, sock);
+          return;
+
+        case "cancel":
+        case "batal":
+          await this.handleCancelCommand(sessionKey, jid, sock);
           return;
 
         case "model":
@@ -140,7 +229,13 @@ export class AskAICommand extends CommandInterface {
 
         case "personality":
         case "persona":
-          await this.handlePersonalityCommand(user, jid, sock, args.slice(1));
+          await this.handlePersonalityCommand(
+            user,
+            sessionKey,
+            jid,
+            sock,
+            args.slice(1),
+          );
           return;
 
         case "kb":
@@ -152,36 +247,65 @@ export class AskAICommand extends CommandInterface {
       }
     }
 
-    // Get the prompt from args or quoted message
+    // Parse explicit deep-research flags (--deep / --riset) anywhere in args
+    let explicitDeepResearch = false;
+    const filteredArgs: string[] = [];
+    for (const token of args) {
+      const lower = token.toLowerCase();
+      if (lower === "--deep" || lower === "--riset") {
+        explicitDeepResearch = true;
+      } else {
+        filteredArgs.push(token);
+      }
+    }
+
     let quotedText = "";
-    let prompt = args.join(" ").trim();
+    let prompt = filteredArgs.join(" ").trim();
     const userPushName = msg.pushName;
     const imageInput = await this.extractImageInput(msg, jid, sock);
+    const documentResult = await this.extractDocumentInput(msg, sock);
 
-    if (msg?.message?.extendedTextMessage?.contextInfo?.quotedMessage) {
-      const contextInfo = msg.message.extendedTextMessage.contextInfo;
-      const quoted = contextInfo.quotedMessage;
+    if (documentResult.tooLarge) {
+      await sock.sendMessage(
+        jid,
+        {
+          text: "❌ Ukuran dokumen terlalu besar untuk dibaca AI (maksimal 2 MB).",
+        },
+        { quoted: msg as WAMessage },
+      );
+      return;
+    }
+
+    const unwrappedMsg = this.unwrapMessage(msg?.message);
+    const contextInfo =
+      unwrappedMsg?.extendedTextMessage?.contextInfo ||
+      unwrappedMsg?.imageMessage?.contextInfo ||
+      unwrappedMsg?.videoMessage?.contextInfo ||
+      unwrappedMsg?.documentMessage?.contextInfo;
+
+    if (contextInfo?.quotedMessage) {
+      const quoted = this.unwrapMessage(contextInfo.quotedMessage);
       const participant = contextInfo.participant;
       const isGroupChat = jid.endsWith("@g.us");
 
-      if (quoted?.conversation) quotedText = quoted.conversation;
-      else if (quoted?.extendedTextMessage?.text)
-        quotedText = quoted.extendedTextMessage.text;
-      else if (quoted?.imageMessage?.caption)
-        quotedText = quoted.imageMessage.caption;
+      quotedText =
+        quoted?.conversation ||
+        quoted?.extendedTextMessage?.text ||
+        quoted?.imageMessage?.caption ||
+        quoted?.videoMessage?.caption ||
+        quoted?.documentMessage?.caption ||
+        "";
 
       if (quotedText) {
         let replyContext = "The user replied to a message";
-        if (isGroupChat && participant) {
-          const participantNumber = participant.split("@")[0];
+        const botId = sock?.user?.id?.split(":")[0];
+        const botLid = sock?.user?.lid?.split(":")[0];
+        const participantId = participant?.split("@")[0]?.split(":")[0];
 
-          // Cek apakah pesan yang di-reply adalah pesan dari bot sendiri
-          const botId = sock?.user?.id?.split(":")[0];
-          if (botId && participantNumber === botId) {
-            replyContext = "The user replied to YOUR message";
-          } else {
-            replyContext += ` by @${participantNumber}`;
-          }
+        if (participantId && (participantId === botId || participantId === botLid)) {
+          replyContext = "The user replied to YOUR message";
+        } else if (isGroupChat && participantId) {
+          replyContext += ` by @${participantId}`;
         }
 
         if (prompt) {
@@ -196,6 +320,19 @@ export class AskAICommand extends CommandInterface {
       }
     }
 
+    const documentInput = documentResult.document;
+    if (documentInput) {
+      const pageLabel = documentInput.pageCount
+        ? ` (${documentInput.pageCount} halaman)`
+        : "";
+      const docBlock =
+        `[Dokumen terlampir: ${documentInput.fileName}${pageLabel}]\n` +
+        `"""\n${documentInput.text}\n"""`;
+      prompt = prompt
+        ? `${docBlock}\n\n[Pertanyaan User]:\n${prompt}`
+        : `${docBlock}\n\nTolong rangkum dan jelaskan isi dokumen ini dengan jelas dan ringkas.`;
+    }
+
     if (!prompt && imageInput) {
       prompt = "Tolong jelaskan isi gambar ini dengan jelas dan ringkas.";
     }
@@ -207,18 +344,34 @@ export class AskAICommand extends CommandInterface {
       return;
     }
 
+    // Mid-turn steering: if this user already has an active AI turn in this chat,
+    // steer the running agent instead of starting a conflicting parallel run.
+    const existingRun = activeRuns.get(sessionKey);
+    if (existingRun && !existingRun.cancelled && !imageInput) {
+      try {
+        const outcome = await existingRun.steering.steer(prompt, {
+          interrupt: true,
+        });
+        if (outcome.type === "delivered") {
+          await this.conversationService.addMessage(sessionKey, "user", prompt);
+          await this.reactToMessage(sock, jid, msg, "🎯");
+          return;
+        }
+      } catch (steerErr) {
+        log.debug("Failed to steer active AI run; starting a new turn:", steerErr);
+      }
+    }
+
     try {
-      // Check if this is a group chat
       const isGroupChat = jid.endsWith("@g.us");
 
-      // Add user message to conversation history
-      await this.conversationService.addMessage(user, "user", prompt);
+      // Add user message to chat-isolated conversation history
+      await this.conversationService.addMessage(sessionKey, "user", prompt);
 
-      // Get conversation history for context
-      const history =
-        await this.conversationService.getConversationHistory(user);
+      // Load conversation history + any auto-generated summary
+      const { messages: history, summary: conversationSummary } =
+        await this.conversationService.getConversationContext(sessionKey);
 
-      // Get group context if this is a group chat
       let groupContext = "";
       if (isGroupChat) {
         const groupResponses = await this.responseService.getGroupResponses(
@@ -230,12 +383,10 @@ export class AskAICommand extends CommandInterface {
         }
       }
 
-      // Get AI response with conversation context and group context
       const userModelPreference = await this.getUserModelPreference(user);
       const userPersonalityPreference =
         await this.getUserPersonalityPreference(user);
 
-      // Get user profile traits graph
       let profileGraphContext = "";
       try {
         const preferenceService = await this.getUserPreferenceService();
@@ -263,12 +414,13 @@ export class AskAICommand extends CommandInterface {
         userModelPreference,
         userPersonalityPreference,
         profileGraphContext,
+        {
+          sessionKey,
+          explicitDeepResearch,
+          conversationSummary,
+        },
       );
 
-      // Persist the assistant turn from the text the user actually received.
-      // Replies delivered through reply_message/send_message never appear in
-      // the final model text, which previously made the bot forget its own
-      // answers on the next turn.
       const assistantReply =
         completion.sentTexts.length > 0
           ? completion.sentTexts.join("\n\n")
@@ -276,12 +428,11 @@ export class AskAICommand extends CommandInterface {
 
       if (assistantReply.trim()) {
         await this.conversationService.addMessage(
-          user,
+          sessionKey,
           "assistant",
           assistantReply.trim(),
         );
 
-        // Save response to group context if this is a group chat
         if (isGroupChat) {
           await this.responseService.saveResponse(
             jid,
@@ -292,10 +443,9 @@ export class AskAICommand extends CommandInterface {
           );
         }
       }
-
-      // Do not send the model text directly; the model should respond via tools.
     } catch (error) {
       console.error("Error in AI conversation:", error);
+      await this.reactToMessage(sock, jid, msg, "❌");
       await sock.sendMessage(jid, {
         text: "Terjadi kesalahan saat berkomunikasi dengan AI. Silakan coba lagi.",
       });
@@ -303,7 +453,7 @@ export class AskAICommand extends CommandInterface {
   }
 
   async getAICompletion(
-    conversationHistory: import("../../domain/services/AIConversationService.js").AIMessage[],
+    conversationHistory: AIMessage[],
     user: string,
     userPushName: string | null | undefined,
     groupContext?: string,
@@ -314,9 +464,18 @@ export class AskAICommand extends CommandInterface {
     userModelPreference?: AIModelKey | null,
     userPersonalityPreference?: AIPersonality | null,
     profileGraphContext?: string,
+    runtimeOptions?: {
+      sessionKey?: string;
+      explicitDeepResearch?: boolean;
+      conversationSummary?: string;
+    },
   ): Promise<AICompletionResult> {
     let statusMsgKey: proto.IMessageKey | undefined;
+    let statusState: "thinking" | "working" | "streaming" = "thinking";
     const sentTexts: string[] = [];
+    const sessionKey =
+      runtimeOptions?.sessionKey ||
+      buildConversationSessionKey(jid || user, user);
 
     const recordSentText = (text?: string | null) => {
       const clean = text?.trim();
@@ -324,6 +483,15 @@ export class AskAICommand extends CommandInterface {
       if (sentTexts[sentTexts.length - 1] === clean) return;
       sentTexts.push(clean);
     };
+
+    const runController = new AbortController();
+    const steering = createSteering();
+    const activeRun: ActiveAIRun = {
+      controller: runController,
+      steering,
+      cancelled: false,
+    };
+    activeRuns.set(sessionKey, activeRun);
 
     try {
       const activePersonality = userPersonalityPreference || "nexa";
@@ -345,7 +513,6 @@ export class AskAICommand extends CommandInterface {
           userRoles,
         });
 
-      // Load the base prompt from markdown file
       const base_prompt = loadPersonalityPrompt(activePersonality, {
         groupContext,
         currentDate: new Date().toString(),
@@ -361,7 +528,7 @@ export class AskAICommand extends CommandInterface {
       const lastUserMessage =
         conversationHistory.findLast((m) => m.role === "user")?.content || "";
 
-      const route = this.providerRouter.getRoutedModel({
+      let route = this.providerRouter.getRoutedModel({
         requiresMultimodal: Boolean(imageInput),
         preferredModel: userModelPreference || undefined,
       });
@@ -371,74 +538,65 @@ export class AskAICommand extends CommandInterface {
         finalSystemPrompt += `\n\nYou are currently chatting with user: ${userPushName}`;
       }
 
+      if (runtimeOptions?.conversationSummary?.trim()) {
+        finalSystemPrompt +=
+          `\n\n### EARLIER CONVERSATION SUMMARY\n` +
+          `Here is a compressed summary of earlier turns in this chat session:\n` +
+          `${runtimeOptions.conversationSummary.trim()}`;
+      }
+
       if (imageInput && !route.supportsMultimodal) {
-        finalSystemPrompt += `\n\n### IMAGE ATTACHED BUT NOT PROCESSABLE\n` +
+        finalSystemPrompt +=
+          `\n\n### IMAGE ATTACHED BUT NOT PROCESSABLE\n` +
           `The user attached an image, but the active model (${route.provider}/${route.modelId}) cannot read images.\n` +
           `Tell the user briefly that the current AI model cannot process images, then answer any text part of their request.`;
       }
 
       if (profileGraphContext) {
-        finalSystemPrompt += `\n\n### USER structured PROFILE GRAPH (CORE FACT MEMORY)\n` +
+        finalSystemPrompt +=
+          `\n\n### USER STRUCTURED PROFILE GRAPH (CORE FACT MEMORY)\n` +
           `These are structured, verified facts you know about the user:\n` +
           `${profileGraphContext}\n` +
           `Refer to this to customize nickname, greeting, preferences, or personal details.`;
       }
 
-      finalSystemPrompt +=
-        `\n\nUser-facing output rule: You can only communicate back to the user through \`reply_message()\`, \`send_message()\`, and \`send_media()\`` +
-        ` Always deliver the actual response using reply_message() or send_message().` +
-        ` If you need to send a file, image, video, audio, or document, use send_media().`;
+      // Only expose MEMORY.md protocol instructions to privileged admins who have the tools.
+      if (isPrivilegedUser) {
+        finalSystemPrompt += `\n\n### MEMORY & CONTEXT PROTOCOL (ADMIN)
+1. **Global Memory Access**: Use \`read_memory()\` (discoverable via \`tool_search\`) to check \`MEMORY.md\` for high-level personal details, global facts, or persistent instructions.
+2. **Memory Updates**: Use \`update_memory()\` only for durable facts, stable preferences, or long-lived project decisions; skip transient chatter.`;
+      }
 
-      // --- Memory & Context Protocol ---
-      finalSystemPrompt += `\n\n### MEMORY & CONTEXT PROTOCOL
-1. **Global Memory Access**: Use \`read_memory()\` to check \`MEMORY.md\` for high-level personal details, global facts, or persistent instructions about the user.
-2. **Contextual Awareness**: Use the information found to personalize your response and maintain consistency.
-3. **Memory Updates**: If the user shares important personal details (e.g., their name, preferences, or significant life events), use \`update_memory()\` to store this for future reference.
-4. **Durable Facts Only**: Store stable preferences, identities, recurring instructions, and long-lived decisions; skip transient chatter.`;
-
-      // --- Deep Research Enhancement ---
-      const isResearchIntent = this.detectResearchIntent(lastUserMessage);
+      // Deep research detection (explicit --deep/--riset flag OR strict explicit phrases)
+      const isResearchIntent =
+        runtimeOptions?.explicitDeepResearch === true ||
+        this.detectResearchIntent(lastUserMessage);
 
       let stopWhenSteps = 30;
       if (isResearchIntent) {
         stopWhenSteps = 60;
         finalSystemPrompt += `\n\n### DEEP RESEARCH PROTOCOL ACTIVATED
 You have identified a research-heavy request. Follow these steps for maximum accuracy:
-1. **Multi-Source Verification**: Do not rely on a single search result. Compare information from at least 3 different sources.
-2. **Deep Reading**: Use \`web_fetch()\` on at least 2-3 high-quality URLs from search results to understand the context beyond search snippets.
-3. **Fact Checking**: Check for contradictory information. If found, present both sides.
-4. **Structured Report**: Synthesize your findings into a comprehensive, well-structured report. Use bolding and lists for readability.
-5. **Citations**: Always include the source URLs you used at the end of your report.
+1. **Multi-Source Verification**: Compare information from at least 3 different sources.
+2. **Deep Reading**: Use \`web_fetch()\` or \`web_extract()\` on at least 2-3 high-quality URLs from search results to understand full context beyond snippets.
+3. **Fact Checking**: Check for contradictory information and note both sides if found.
+4. **Structured Report**: Synthesize findings clearly with bold headers and bullet lists for WhatsApp readability.
+5. **Citations**: Include the source URLs used at the end of your report.
 6. **Efficiency**: You have an increased step limit (60 steps) to complete this investigation.`;
 
         log.info("Deep Research Mode activated for this request (60 steps)");
       }
-      // ---------------------------------
 
-      // Build conversation messages for AI SDK.
       const messages: ModelMessage[] = [];
-
-      // Limit to last 40 messages to prevent context window overflow
       const MAX_CONTEXT_TURNS = 40;
       const recentHistory = conversationHistory.slice(-MAX_CONTEXT_TURNS);
-
       const latestUserMessageIndex = imageInput
         ? this.findLatestUserMessageIndex(recentHistory)
         : -1;
 
-      // Add conversation history
       for (const [index, message] of recentHistory.entries()) {
-        // Do not replay stored tool messages from previous turns.
-        // They may lack required metadata (tool name + paired tool_calls context)
-        // and can break provider-side validation.
-        if (message.role === "tool") {
-          continue;
-        }
-
-        // Also skip assistant messages that have empty content (likely tool call triggers without text)
-        if (message.role === "assistant" && !message.content?.trim()) {
-          continue;
-        }
+        if (message.role === "tool") continue;
+        if (message.role === "assistant" && !message.content?.trim()) continue;
 
         if (
           route.supportsMultimodal &&
@@ -449,10 +607,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
           messages.push({
             role: "user",
             content: [
-              {
-                type: "text",
-                text: message.content,
-              },
+              { type: "text", text: message.content },
               {
                 type: "image",
                 image: imageInput.dataUrl,
@@ -460,7 +615,6 @@ You have identified a research-heavy request. Follow these steps for maximum acc
               },
             ],
           });
-
           continue;
         }
 
@@ -470,459 +624,638 @@ You have identified a research-heavy request. Follow these steps for maximum acc
         });
       }
 
-      let responseToolUsed = false;
-
-      let aiTools: ConstructorParameters<typeof ToolLoopAgent>[0]["tools"];
-      aiTools = {
-        update_profile_trait: createTool({
-          description: "Update a structured trait/fact in the user's profile graph memory (e.g. name, preferences, favorite things). Set value to empty/remove/delete to delete.",
-          inputSchema: z.object({
-            key: z.string().min(1).describe("The profile fact key, e.g. 'petName' or 'preferredProgrammingLanguage'"),
-            value: z.string().describe("The profile fact value to save, or empty string to delete"),
-          }),
-          execute: async ({ key, value }) => {
-            try {
-              const preferenceService = await this.getUserPreferenceService();
-              if (!value || value.trim() === "" || value.trim() === "delete" || value.trim() === "remove") {
-                await preferenceService.deleteProfileTrait(user, key);
-                return `Successfully deleted trait '${key}' for user.`;
-              }
-              await preferenceService.updateProfileTrait(user, key, value);
-              return `Successfully updated trait '${key}' to '${value}' in user's profile graph memory.`;
-            } catch (err) {
-              log.error("Failed to update profile trait:", err);
-              return `Error updating profile trait: ${err instanceof Error ? err.message : String(err)}`;
-            }
-          },
-        }),
-        delegate_task: createTool({
-          description: "Delegate a complex sub-task to a specialized subagent (researcher, coder, writer) to offload work.",
-          inputSchema: z.object({
-            agentType: z.enum(["researcher", "coder", "writer"]),
-            task: z.string().min(1).describe("Specific detailed task description for the subagent to execute"),
-          }),
-          execute: async ({ agentType, task }) => {
-            try {
-              log.info(`Executing delegated task to subagent '${agentType}': ${task}`);
-              return await runSubagentTask(route, agentType, task, aiTools);
-            } catch (err) {
-              log.error(`Error in subagent delegation:`, err);
-              return `Error executing delegated task: ${err instanceof Error ? err.message : String(err)}`;
-            }
-          },
-        }),
-        web_search: createTool({
-          description: "Search the web for information",
-          inputSchema: z.object({
-            query: z.string().min(1),
-            topic: z.enum(["general", "news", "finance"]).optional(),
-            searchDepth: z
-              .enum(["basic", "advanced", "fast", "ultra-fast"])
-              .optional(),
-            includeAnswer: z
-              .union([z.boolean(), z.enum(["basic", "advanced"])])
-              .optional(),
-          }),
-          execute: async ({ query, topic, searchDepth, includeAnswer }) =>
-              web_search(query, topic, { searchDepth, includeAnswer }),
-        }),
-        web_extract: createTool({
-          description: "Extract clean content from one or more URLs using Tavily Extract API",
-          inputSchema: z.object({
-            urls: z.union([z.string(), z.array(z.string())]),
-            query: z.string().optional().describe("Optional query to search/filter the page content for relevance"),
-          }),
-          execute: async ({ urls, query }) => web_extract(urls, query),
-        }),
-        send_message: createTool({
-          description:
-            "Send a plain text follow-up message to the current chat.",
-          inputSchema: z.object({
-            text: z.string().min(1),
-          }),
-          execute: async ({ text }) => {
-            const result = await send_chat_message(text, {
-              jid: jid!,
-              sock: sock!,
-              msg: msg!,
-            });
-            recordSentText(text);
-            return result;
-          },
-        }),
-        reply_message: createTool({
-          description:
-            "Send a plain text reply that quotes the current user message.",
-          inputSchema: z.object({
-            text: z.string().min(1),
-          }),
-          execute: async ({ text }) => {
-            const result = await reply_chat_message(text, {
-              jid: jid!,
-              sock: sock!,
-              msg: msg!,
-            });
-            recordSentText(text);
-            return result;
-          },
-        }),
-        send_media: createTool({
-          description:
-            "Send media or a document to the current chat from a URL or data URL.",
-          inputSchema: z
-            .object({
-              mediaType: z.enum(["image", "video", "audio", "document"]),
-              url: z.string().url().optional(),
-              dataUrl: z.string().optional(),
-              caption: z.string().optional(),
-              fileName: z.string().optional(),
-              mimetype: z.string().optional(),
-              reply: z.boolean().optional().default(false),
-            })
-            .refine((value) => Boolean(value.url || value.dataUrl), {
-              message: "Either url or dataUrl must be provided.",
+      // Build toolset with toolSearch + deferLoading so casual prompts stay lightweight
+      const buildTools = (activeRoute: typeof route): ToolSet => {
+        const tools: ToolSet = {
+          tool_search: toolSearch({ maxResults: 5 }),
+          update_profile_trait: createTool({
+            description:
+              "Update a structured trait/fact in the user's profile graph memory (e.g. name, preferences, favorite things). Set value to empty/remove/delete to delete.",
+            inputSchema: z.object({
+              key: z
+                .string()
+                .min(1)
+                .describe(
+                  "The profile fact key, e.g. 'petName' or 'preferredProgrammingLanguage'",
+                ),
+              value: z
+                .string()
+                .describe(
+                  "The profile fact value to save, or empty string to delete",
+                ),
             }),
-          execute: async (input) => {
-            const result = await send_chat_media(input, {
-              jid: jid!,
-              sock: sock!,
-              msg: msg!,
-            });
-            recordSentText(input.caption);
-            return result;
-          },
-        }),
-        get_bot_commands: createTool({
-          description:
-            "Get a list of available bot commands, optionally filtered by query",
-          inputSchema: z.object({
-            query: z.string().optional(),
-          }),
-          execute: async ({ query }) => get_bot_commands(query),
-        }),
-        get_command_help: createTool({
-          description:
-            "Get detailed help information for a specific bot command",
-          inputSchema: z.object({
-            commandName: z.string().min(1),
-          }),
-          execute: async ({ commandName }) => get_command_help(commandName),
-        }),
-        get_current_time: createTool({
-          description: "Get the current date and time",
-          inputSchema: z.object({}),
-          execute: async () => new Date().toString(),
-        }),
-        // Admin-only tools: filesystem, shell, and the shared MEMORY.md.
-        // Non-admins get none of them, so a prompt-injected message cannot
-        // read secrets or execute commands on the bot host.
-        ...(isPrivilegedUser
-          ? {
-              list_files: createTool({
-                description: "List files in a directory",
-                inputSchema: z.object({
-                  path: z.string().optional().default("."),
-                }),
-                execute: async ({ path }) => list_files(path),
-              }),
-              read_file: createTool({
-                description: "Read the content of a file",
-                inputSchema: z.object({
-                  path: z.string(),
-                }),
-                execute: async ({ path }) => read_file(path),
-              }),
-              write_file: createTool({
-                description: "Write content to a file (overwrites if exists)",
-                inputSchema: z.object({
-                  path: z.string(),
-                  content: z.string(),
-                }),
-                execute: async ({ path, content }) => write_file(path, content),
-              }),
-              delete_file: createTool({
-                description: "Delete a file",
-                inputSchema: z.object({
-                  path: z.string(),
-                }),
-                execute: async ({ path }) => delete_file(path),
-              }),
-              update_memory: createTool({
-                description: "Update persistent memory in MEMORY.md",
-                inputSchema: z.object({
-                  content: z.string(),
-                  mode: z
-                    .enum(["append", "overwrite"])
-                    .optional()
-                    .default("append"),
-                }),
-                execute: async ({ content, mode }) =>
-                  update_memory(content, mode),
-              }),
-              read_memory: createTool({
-                description: "Read the entire content of MEMORY.md",
-                inputSchema: z.object({}),
-                execute: async () => read_memory(),
-              }),
-              exec_command: createTool({
-                description: "Execute a shell command in the bot's workspace",
-                inputSchema: z.object({
-                  command: z.string(),
-                }),
-                execute: async ({ command }) => exec_command(command),
-              }),
-              list_groups: createTool({
-                description:
-                  "List the WhatsApp groups this bot has joined (name, JID, member count, admin-only posting). Admin only. Use this before sending an announcement when the group name is unclear.",
-                inputSchema: z.object({
-                  refresh: z.boolean().optional().default(false),
-                }),
-                execute: async ({ refresh }) => {
-                  if (!sock) return "Status: FAILED\nError: socket belum siap.";
-
-                  try {
-                    const groups = await fetchJoinedGroups(sock, {
-                      forceRefresh: refresh,
-                    });
-
-                    if (groups.length === 0) {
-                      return "Bot belum bergabung di grup mana pun.";
-                    }
-
-                    const lines = groups.map(
-                      (group, index) =>
-                        `${index + 1}. ${group.subject} · ${group.participants} anggota${
-                          group.announce ? " · hanya admin" : ""
-                        }\n   JID: ${group.jid}`,
-                    );
-
-                    return `Total ${groups.length} grup:\n\n${lines.join("\n")}`;
-                  } catch (error) {
-                    log.error("Failed to list joined groups:", error);
-                    return `Status: FAILED\nError: gagal mengambil daftar grup (${
-                      error instanceof Error ? error.message : String(error)
-                    }).`;
-                  }
-                },
-              }),
-              send_group_message: createTool({
-                description:
-                  "Send a text message or announcement to one of the WhatsApp groups the bot has joined. Admin only. Call list_groups first if the group name is ambiguous. Set dryRun=true to preview the resolved group and message without sending.",
-                inputSchema: z.object({
-                  group: z
-                    .string()
-                    .min(1)
-                    .describe(
-                      "Group JID (e.g. 1203630...@g.us) or (part of) the group name",
-                    ),
-                  text: z.string().min(1).max(4000),
-                  dryRun: z.boolean().optional().default(false),
-                }),
-                execute: async ({ group, text, dryRun }) => {
-                  if (!sock) return "Status: FAILED\nError: socket belum siap.";
-
-                  try {
-                    const groups = await fetchJoinedGroups(sock);
-                    const resolution = resolveGroup(groups, group);
-
-                    if (resolution.status === "ambiguous") {
-                      return `Status: FAILED\nError: nama grup "${group}" ambigu. Kandidat:\n${resolution.candidates
-                        .map((item) => `- ${item.subject} (${item.jid})`)
-                        .join("\n")}\nMinta admin memilih salah satu JID di atas.`;
-                    }
-
-                    if (resolution.status === "not_found") {
-                      const suggestions =
-                        resolution.suggestions.length > 0
-                          ? `\nMungkin maksudnya:\n${resolution.suggestions
-                              .map((item) => `- ${item.subject} (${item.jid})`)
-                              .join("\n")}`
-                          : "";
-                      return `Status: FAILED\nError: grup "${group}" tidak ditemukan di daftar grup bot.${suggestions}`;
-                    }
-
-                    const target = resolution.group;
-                    const formatted = formatResponseForWhatsApp(text);
-
-                    if (dryRun) {
-                      return `Status: PREVIEW (belum dikirim)\nGroup: ${target.subject}\nJID: ${target.jid}\nMessage:\n${formatted}`;
-                    }
-
-                    const messageId = await sendGroupText(
-                      sock,
-                      target.jid,
-                      formatted,
-                    );
-
-                    log.info(
-                      `AI sent a group message to ${target.jid} (${target.subject}) as ${user}`,
-                    );
-
-                    return `Status: SENT\nGroup: ${target.subject}\nJID: ${target.jid}\nMessage ID: ${messageId || "-"}`;
-                  } catch (error) {
-                    log.error("Failed to send group message:", error);
-                    return `Status: FAILED\nError: ${
-                      error instanceof Error ? error.message : String(error)
-                    }`;
-                  }
-                },
-              }),
-            }
-          : {}),
-        web_fetch: createTool({
-          description: "Fetch content from a URL",
-          inputSchema: z.object({
-            url: z.string().url(),
-            options: z
-              .object({
-                method: z.string().optional(),
-                headers: z.record(z.string(), z.string()).optional(),
-                body: z.string().optional(),
-                timeout: z.number().optional(),
-                allowList: z.array(z.string()).optional(),
-                blockList: z.array(z.string()).optional(),
-              })
-              .optional(),
-          }),
-          execute: async ({ url, options }) => web_fetch(url, options),
-        }),
-        ...(jid && sock && msg
-          ? {
-              execute_bot_command: createTool({
-                description:
-                  "Execute a bot command with given arguments. The result reports whether the command succeeded (Status) and includes the messages it already sent to the chat. Check Status before telling the user the action worked.",
-                inputSchema: z.object({
-                  commandName: z.string().min(1),
-                  args: z.array(z.string()),
-                }),
-                execute: async ({ commandName, args }) =>
-                  execute_bot_command(commandName, args, {
-                    jid: jid!,
-                    user,
-                    sock: sock!,
-                    msg: msg!,
-                  }),
-              }),
-            }
-          : {}),
-      };
-
-      const agent = createAskAgent(
-        route,
-        finalSystemPrompt,
-        aiTools,
-        stopWhenSteps,
-        isResearchIntent,
-      );
-
-      const toolEmojis: Record<string, string> = {
-        update_profile_trait: "👤",
-        delegate_task: "👥",
-        web_search: "🌐",
-        web_extract: "📥",
-        send_message: "📤",
-        reply_message: "💬",
-        send_media: "🖼️",
-        get_bot_commands: "🤖",
-        get_command_help: "❓",
-        list_files: "📂",
-        read_file: "📄",
-        write_file: "📝",
-        delete_file: "🗑️",
-        update_memory: "🧠",
-        read_memory: "📖",
-        exec_command: "💻",
-        list_groups: "👥",
-        send_group_message: "📢",
-        web_fetch: "🌐",
-        execute_bot_command: "⚙️",
-      };
-
-      const result = await agent.generate({
-        messages,
-        onStepFinish: async ({ toolCalls, text }) => {
-          log.debug(
-            `AI step finished using provider=${route.provider}, model=${route.modelId}`,
-          );
-
-          const calledTools = (toolCalls || [])
-            .map((call) => call?.toolName)
-            .filter((name): name is string => Boolean(name));
-
-          if (
-            calledTools.includes("reply_message") ||
-            calledTools.includes("send_message") ||
-            calledTools.includes("send_media")
-          ) {
-            responseToolUsed = true;
-          }
-
-          if (calledTools.length > 0) {
-            log.info(`Tool calls detected: ${calledTools.join(", ")}`);
-
-            if (jid && sock) {
-              const toolDescriptions = (toolCalls || []).map((call) => {
-                const name = call?.toolName || "unknown";
-                const emoji = toolEmojis[name] || "🛠️";
-                const readableName = name
-                  .replace(/_/g, " ")
-                  .replace(/\b\w/g, (l) => l.toUpperCase());
-                return `${emoji} *${readableName}*`;
-              });
-
-              const statusText = `🛠️ *AI sedang bekerja:*\n\n${toolDescriptions.join("\n")}`;
-
-              if (!statusMsgKey) {
-                const sent = await sock.sendMessage(jid, { text: statusText });
-                statusMsgKey = sent?.key || undefined;
-              } else {
-                await sock.sendMessage(jid, {
-                  text: statusText,
-                  edit: statusMsgKey,
-                });
-              }
-
-              if (text?.trim()) {
-                if (msg) {
-                  await reply_chat_message(text.trim(), { jid, sock, msg });
-                } else {
-                  await sock.sendMessage(jid, { text: text.trim() });
+            execute: async ({ key, value }) => {
+              try {
+                const preferenceService = await this.getUserPreferenceService();
+                if (
+                  !value ||
+                  value.trim() === "" ||
+                  value.trim() === "delete" ||
+                  value.trim() === "remove"
+                ) {
+                  await preferenceService.deleteProfileTrait(user, key);
+                  return `Successfully deleted trait '${key}' for user.`;
                 }
-                recordSentText(text);
+                await preferenceService.updateProfileTrait(user, key, value);
+                return `Successfully updated trait '${key}' to '${value}' in user's profile graph memory.`;
+              } catch (err) {
+                log.error("Failed to update profile trait:", err);
+                return `Error updating profile trait: ${err instanceof Error ? err.message : String(err)}`;
               }
-            }
-          }
-        },
-      });
+            },
+          }),
+          web_search: createTool({
+            description: "Search the web for information",
+            inputSchema: z.object({
+              query: z.string().min(1),
+              topic: z.enum(["general", "news", "finance"]).optional(),
+              searchDepth: z
+                .enum(["basic", "advanced", "fast", "ultra-fast"])
+                .optional(),
+              includeAnswer: z
+                .union([z.boolean(), z.enum(["basic", "advanced"])])
+                .optional(),
+            }),
+            execute: async ({ query, topic, searchDepth, includeAnswer }) =>
+              web_search(query, topic, { searchDepth, includeAnswer }),
+          }),
+          send_message: createTool({
+            description:
+              "Send an extra separate plain text follow-up bubble to the current chat (only when an additional bubble beyond your main reply is needed).",
+            inputSchema: z.object({
+              text: z.string().min(1),
+            }),
+            execute: async ({ text }) => {
+              const result = await send_chat_message(text, {
+                jid: jid!,
+                sock: sock!,
+                msg: msg!,
+              });
+              recordSentText(text);
+              return result;
+            },
+          }),
+          send_media: createTool({
+            description:
+              "Send media or a document to the current chat from a URL or data URL.",
+            inputSchema: z
+              .object({
+                mediaType: z.enum(["image", "video", "audio", "document"]),
+                url: z.string().url().optional(),
+                dataUrl: z.string().optional(),
+                caption: z.string().optional(),
+                fileName: z.string().optional(),
+                mimetype: z.string().optional(),
+                reply: z.boolean().optional().default(false),
+              })
+              .refine((value) => Boolean(value.url || value.dataUrl), {
+                message: "Either url or dataUrl must be provided.",
+              }),
+            execute: async (input) => {
+              const result = await send_chat_media(input, {
+                jid: jid!,
+                sock: sock!,
+                msg: msg!,
+              });
+              recordSentText(input.caption);
+              return result;
+            },
+          }),
+          ...(jid && sock && msg
+            ? {
+                execute_bot_command: createTool({
+                  description:
+                    "Execute a bot command with given arguments. The result reports whether the command succeeded (Status) and includes the messages it already sent to the chat. Check Status before telling the user the action worked.",
+                  inputSchema: z.object({
+                    commandName: z.string().min(1),
+                    args: z.array(z.string()),
+                  }),
+                  execute: async ({ commandName, args }) =>
+                    execute_bot_command(commandName, args, {
+                      jid: jid!,
+                      user,
+                      sock: sock!,
+                      msg: msg!,
+                    }),
+                }),
+              }
+            : {}),
+          // Deferred tools (web_fetch & web_extract are eagerly loaded in --deep mode)
+          web_fetch: createTool({
+            description: "Fetch content from a URL",
+            deferLoading: !isResearchIntent,
+            inputSchema: z.object({
+              url: z.string().url(),
+              options: z
+                .object({
+                  method: z.string().optional(),
+                  headers: z.record(z.string(), z.string()).optional(),
+                  body: z.string().optional(),
+                  timeout: z.number().optional(),
+                  allowList: z.array(z.string()).optional(),
+                  blockList: z.array(z.string()).optional(),
+                })
+                .optional(),
+            }),
+            execute: async ({ url, options }) => web_fetch(url, options),
+          }),
+          web_extract: createTool({
+            description:
+              "Extract clean content from one or more URLs using Exa/Tavily Extract API",
+            deferLoading: !isResearchIntent,
+            inputSchema: z.object({
+              urls: z.union([z.string(), z.array(z.string())]),
+              query: z
+                .string()
+                .optional()
+                .describe(
+                  "Optional query to search/filter the page content for relevance",
+                ),
+            }),
+            execute: async ({ urls, query }) => web_extract(urls, query),
+          }),
+          delegate_task: createTool({
+            description:
+              "Delegate a complex sub-task to a specialized subagent (researcher, coder, writer) to offload work.",
+            deferLoading: true,
+            inputSchema: z.object({
+              agentType: z.enum(["researcher", "coder", "writer"]),
+              task: z
+                .string()
+                .min(1)
+                .describe(
+                  "Specific detailed task description for the subagent to execute",
+                ),
+            }),
+            execute: async ({ agentType, task }) => {
+              try {
+                log.info(
+                  `Executing delegated task to subagent '${agentType}': ${task}`,
+                );
+                return await runSubagentTask(activeRoute, agentType, task, tools);
+              } catch (err) {
+                log.error(`Error in subagent delegation:`, err);
+                return `Error executing delegated task: ${err instanceof Error ? err.message : String(err)}`;
+              }
+            },
+          }),
+          get_bot_commands: createTool({
+            description:
+              "Get a list of available bot commands, optionally filtered by query",
+            deferLoading: true,
+            inputSchema: z.object({
+              query: z.string().optional(),
+            }),
+            execute: async ({ query }) => get_bot_commands(query),
+          }),
+          get_command_help: createTool({
+            description:
+              "Get detailed help information for a specific bot command",
+            deferLoading: true,
+            inputSchema: z.object({
+              commandName: z.string().min(1),
+            }),
+            execute: async ({ commandName }) => get_command_help(commandName),
+          }),
+          get_current_time: createTool({
+            description: "Get the current date and time",
+            deferLoading: true,
+            inputSchema: z.object({}),
+            execute: async () => new Date().toString(),
+          }),
+          // Native feature tools (deferred behind tool_search so base prompt stays lean)
+          ...createNativeFeatureTools(jid && sock ? { jid, sock } : undefined),
+          // Admin-only tools (all deferred behind tool_search to save prompt tokens)
+          ...(isPrivilegedUser
+            ? {
+                list_files: createTool({
+                  description: "List files in a directory",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    path: z.string().optional().default("."),
+                  }),
+                  execute: async ({ path }) => list_files(path),
+                }),
+                read_file: createTool({
+                  description: "Read the content of a file",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    path: z.string(),
+                  }),
+                  execute: async ({ path }) => read_file(path),
+                }),
+                write_file: createTool({
+                  description: "Write content to a file (overwrites if exists)",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    path: z.string(),
+                    content: z.string(),
+                  }),
+                  execute: async ({ path, content }) =>
+                    write_file(path, content),
+                }),
+                delete_file: createTool({
+                  description: "Delete a file",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    path: z.string(),
+                  }),
+                  execute: async ({ path }) => delete_file(path),
+                }),
+                update_memory: createTool({
+                  description: "Update persistent memory in MEMORY.md",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    content: z.string(),
+                    mode: z
+                      .enum(["append", "overwrite"])
+                      .optional()
+                      .default("append"),
+                  }),
+                  execute: async ({ content, mode }) =>
+                    update_memory(content, mode),
+                }),
+                read_memory: createTool({
+                  description: "Read the entire content of MEMORY.md",
+                  deferLoading: true,
+                  inputSchema: z.object({}),
+                  execute: async () => read_memory(),
+                }),
+                exec_command: createTool({
+                  description: "Execute a shell command in the bot's workspace",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    command: z.string(),
+                  }),
+                  execute: async ({ command }) => exec_command(command),
+                }),
+                list_groups: createTool({
+                  description:
+                    "List the WhatsApp groups this bot has joined (name, JID, member count, admin-only posting). Admin only. Use this before sending an announcement when the group name is unclear.",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    refresh: z.boolean().optional().default(false),
+                  }),
+                  execute: async ({ refresh }) => {
+                    if (!sock) return "Status: FAILED\nError: socket belum siap.";
 
-      if (!responseToolUsed) {
-        const fallbackResponse = result.text?.trim();
+                    try {
+                      const groups = await fetchJoinedGroups(sock, {
+                        forceRefresh: refresh,
+                      });
 
-        if (fallbackResponse && jid && sock && msg) {
-          await reply_chat_message(fallbackResponse, {
+                      if (groups.length === 0) {
+                        return "Bot belum bergabung di grup mana pun.";
+                      }
+
+                      const lines = groups.map(
+                        (group, index) =>
+                          `${index + 1}. ${group.subject} · ${group.participants} anggota${
+                            group.announce ? " · hanya admin" : ""
+                          }\n   JID: ${group.jid}`,
+                      );
+
+                      return `Total ${groups.length} grup:\n\n${lines.join("\n")}`;
+                    } catch (error) {
+                      log.error("Failed to list joined groups:", error);
+                      return `Status: FAILED\nError: gagal mengambil daftar grup (${
+                        error instanceof Error ? error.message : String(error)
+                      }).`;
+                    }
+                  },
+                }),
+                send_group_message: createTool({
+                  description:
+                    "Send a text message or announcement to one of the WhatsApp groups the bot has joined. Admin only. Call list_groups first if the group name is ambiguous. Set dryRun=true to preview the resolved group and message without sending.",
+                  deferLoading: true,
+                  inputSchema: z.object({
+                    group: z
+                      .string()
+                      .min(1)
+                      .describe(
+                        "Group JID (e.g. 1203630...@g.us) or (part of) the group name",
+                      ),
+                    text: z.string().min(1).max(4000),
+                    dryRun: z.boolean().optional().default(false),
+                  }),
+                  execute: async ({ group, text, dryRun }) => {
+                    if (!sock) return "Status: FAILED\nError: socket belum siap.";
+
+                    try {
+                      const groups = await fetchJoinedGroups(sock);
+                      const resolution = resolveGroup(groups, group);
+
+                      if (resolution.status === "ambiguous") {
+                        return `Status: FAILED\nError: nama grup "${group}" ambigu. Kandidat:\n${resolution.candidates
+                          .map((item) => `- ${item.subject} (${item.jid})`)
+                          .join("\n")}\nMinta admin memilih salah satu JID di atas.`;
+                      }
+
+                      if (resolution.status === "not_found") {
+                        const suggestions =
+                          resolution.suggestions.length > 0
+                            ? `\nMungkin maksudnya:\n${resolution.suggestions
+                                .map((item) => `- ${item.subject} (${item.jid})`)
+                                .join("\n")}`
+                            : "";
+                        return `Status: FAILED\nError: grup "${group}" tidak ditemukan di daftar grup bot.${suggestions}`;
+                      }
+
+                      const target = resolution.group;
+                      const formatted = formatResponseForWhatsApp(text);
+
+                      if (dryRun) {
+                        return `Status: PREVIEW (belum dikirim)\nGroup: ${target.subject}\nJID: ${target.jid}\nMessage:\n${formatted}`;
+                      }
+
+                      const messageId = await sendGroupText(
+                        sock,
+                        target.jid,
+                        formatted,
+                      );
+
+                      log.info(
+                        `AI sent a group message to ${target.jid} (${target.subject}) as ${user}`,
+                      );
+
+                      return `Status: SENT\nGroup: ${target.subject}\nJID: ${target.jid}\nMessage ID: ${messageId || "-"}`;
+                    } catch (error) {
+                      log.error("Failed to send group message:", error);
+                      return `Status: FAILED\nError: ${
+                        error instanceof Error ? error.message : String(error)
+                      }`;
+                    }
+                  },
+                }),
+              }
+            : {}),
+        };
+        return tools;
+      };
+
+      // Visual feedback: typing indicator + ⏳ reaction + quoted "thinking..." bubble
+      if (jid && sock) {
+        await this.setTypingPresence(sock, jid, true);
+        await this.reactToMessage(sock, jid, msg, "⏳");
+        try {
+          const sent = await sock.sendMessage(
             jid,
-            sock,
-            msg,
-          });
-          recordSentText(fallbackResponse);
+            { text: "thinking..." },
+            msg ? { quoted: msg as WAMessage } : undefined,
+          );
+          statusMsgKey = sent?.key || undefined;
+          trackAIMessageId(statusMsgKey?.id);
+        } catch (thinkingErr) {
+          log.warn("Failed to send initial thinking status:", thinkingErr);
         }
       }
 
+      const updateStatusBubble = async (text: string) => {
+        if (!jid || !sock) return;
+        try {
+          if (!statusMsgKey) {
+            const sent = await sock.sendMessage(
+              jid,
+              { text },
+              msg ? { quoted: msg as WAMessage } : undefined,
+            );
+            statusMsgKey = sent?.key || undefined;
+            trackAIMessageId(statusMsgKey?.id);
+          } else {
+            await sock.sendMessage(jid, {
+              text,
+              edit: statusMsgKey,
+            });
+          }
+        } catch (editErr) {
+          log.debug("Failed to update AI status bubble:", editErr);
+        }
+      };
+
+      const runAttempt = async (
+        activeRoute: typeof route,
+        attemptSteering: Steering,
+      ): Promise<{ finalText: string; hadVisibleOutput: boolean }> => {
+        const aiTools = buildTools(activeRoute);
+        const agent = createAskAgent(
+          activeRoute,
+          finalSystemPrompt,
+          aiTools,
+          stopWhenSteps,
+        );
+
+        const timeoutMs = isResearchIntent
+          ? DEEP_RESEARCH_TIMEOUT_MS
+          : NORMAL_TIMEOUT_MS;
+        const attemptSignal = AbortSignal.any([
+          runController.signal,
+          AbortSignal.timeout(timeoutMs),
+        ]);
+
+        let streamedText = "";
+        let lastStreamEditAt = 0;
+        let lastStreamEditValue = "";
+        let hadVisibleOutput = false;
+
+        const onStepFinish = async ({
+          toolCalls,
+        }: {
+          toolCalls?: Array<{ toolName?: string } | undefined>;
+        }) => {
+          log.debug(
+            `AI step finished using provider=${activeRoute.provider}, model=${activeRoute.modelId}`,
+          );
+
+          const visibleTools = (toolCalls || [])
+            .map((call) => call?.toolName)
+            .filter(
+              (name): name is string =>
+                Boolean(name) && !SILENT_STATUS_TOOLS.has(name!),
+            );
+
+          if (visibleTools.length > 0) {
+            log.info(`Tool calls detected: ${visibleTools.join(", ")}`);
+            const toolDescriptions = visibleTools.map((name) => {
+              const emoji = TOOL_EMOJIS[name] || "🛠️";
+              const readableName = name
+                .replace(/_/g, " ")
+                .replace(/\b\w/g, (l: string) => l.toUpperCase());
+              return `${emoji} *${readableName}*`;
+            });
+            statusState = "working";
+            hadVisibleOutput = true;
+            await updateStatusBubble(
+              `🛠️ *AI sedang bekerja:*\n\n${toolDescriptions.join("\n")}`,
+            );
+          }
+        };
+
+        // Prefer streaming when available (production ToolLoopAgent); fall back to generate for legacy mocks
+        if (typeof agent.stream === "function") {
+          const streamResult = await agent.stream({
+            messages,
+            abortSignal: attemptSignal,
+            experimental_steering: attemptSteering,
+            onStepFinish,
+          });
+
+          for await (const part of streamResult.fullStream) {
+            if (part.type === "tool-call") {
+              if (!SILENT_STATUS_TOOLS.has(part.toolName)) {
+                streamedText = "";
+                const emoji = TOOL_EMOJIS[part.toolName] || "🛠️";
+                const readableName = part.toolName
+                  .replace(/_/g, " ")
+                  .replace(/\b\w/g, (l: string) => l.toUpperCase());
+                statusState = "working";
+                hadVisibleOutput = true;
+                await updateStatusBubble(
+                  `🛠️ *AI sedang bekerja:*\n\n${emoji} *${readableName}*`,
+                );
+              }
+            } else if (part.type === "text-delta") {
+              streamedText += part.text;
+              const now = Date.now();
+              if (
+                streamedText.trim().length > 0 &&
+                now - lastStreamEditAt >= STREAM_EDIT_INTERVAL_MS
+              ) {
+                const preview = formatResponseForWhatsApp(streamedText);
+                const clipped =
+                  preview.length > MAX_WHATSAPP_CHUNK_CHARS - 10
+                    ? preview.slice(0, MAX_WHATSAPP_CHUNK_CHARS - 10)
+                    : preview;
+                const display = `${clipped} ▍`;
+                if (display !== lastStreamEditValue) {
+                  lastStreamEditAt = now;
+                  lastStreamEditValue = display;
+                  statusState = "streaming";
+                  hadVisibleOutput = true;
+                  await updateStatusBubble(display);
+                }
+              }
+            }
+          }
+
+          const finalText =
+            (await streamResult.text)?.trim() || streamedText.trim();
+          return { finalText, hadVisibleOutput };
+        }
+
+        const result = await agent.generate({
+          messages,
+          abortSignal: attemptSignal,
+          experimental_steering: attemptSteering,
+          onStepFinish,
+        });
+        return {
+          finalText: result.text?.trim() ?? "",
+          hadVisibleOutput,
+        };
+      };
+
+      let finalText = "";
+      let usedFallbackModel = false;
+      const originalModelId = route.modelId;
+
+      try {
+        const attempt = await runAttempt(route, steering);
+        finalText = attempt.finalText;
+      } catch (primaryError) {
+        const canFallback =
+          !activeRun.cancelled &&
+          route.modelKey !== BotConfig.aiDefaultModel &&
+          sentTexts.length === 0 &&
+          statusState === "thinking";
+
+        if (!canFallback) {
+          throw primaryError;
+        }
+
+        log.warn(
+          `Primary model ${route.modelId} failed; falling back to default model ${AI_MODELS[BotConfig.aiDefaultModel]}:`,
+          primaryError instanceof Error
+            ? primaryError.message
+            : String(primaryError),
+        );
+
+        route = this.providerRouter.getRoutedModel({
+          requiresMultimodal: Boolean(imageInput),
+          preferredModel: BotConfig.aiDefaultModel,
+        });
+        usedFallbackModel = true;
+        const fallbackSteering = createSteering();
+        activeRun.steering = fallbackSteering;
+        const fallbackAttempt = await runAttempt(route, fallbackSteering);
+        finalText = fallbackAttempt.finalText;
+      }
+
+      if (finalText) {
+        const textWithNote = usedFallbackModel
+          ? `${finalText}\n\n_ℹ️ Model ${originalModelId} sedang terkendala, dijawab otomatis dengan ${route.modelId}._`
+          : finalText;
+
+        const formatted = formatResponseForWhatsApp(textWithNote);
+        const chunks = splitWhatsAppMessage(formatted, MAX_WHATSAPP_CHUNK_CHARS);
+
+        if (jid && sock && chunks.length > 0) {
+          await updateStatusBubble(chunks[0]);
+          for (let i = 1; i < chunks.length; i++) {
+            const extra = await sock.sendMessage(jid, { text: chunks[i] });
+            trackAIMessageId(extra?.key?.id);
+          }
+        }
+        recordSentText(finalText);
+      } else if (statusState === "thinking" && jid && sock) {
+        // Model completed solely via tools (e.g. send_media) without extra text
+        await updateStatusBubble("✅ Selesai.");
+      }
+
+      if (jid && sock) {
+        await this.reactToMessage(sock, jid, msg, "✅");
+      }
+
       return {
-        text: result.text?.trim() ?? "",
+        text: finalText,
         sentTexts,
       };
     } catch (error) {
+      if (activeRun.cancelled) {
+        log.info(`AI completion cancelled by user for session ${sessionKey}`);
+        if (jid && sock && statusMsgKey) {
+          await sock
+            .sendMessage(jid, {
+              text: "🛑 Permintaan AI dibatalkan.",
+              edit: statusMsgKey,
+            })
+            .catch(() => {});
+        }
+        if (jid && sock) {
+          await this.reactToMessage(sock, jid, msg, "❌");
+        }
+        return { text: "", sentTexts };
+      }
+
       console.error("Error fetching AI completion:", error);
+      const userFacing = this.formatAIErrorMessage(error);
 
       try {
-        const userFacing =
-          "Maaf, terjadi kesalahan saat menghubungi penyedia AI. Silakan coba lagi nanti.";
-
-        if (jid && sock && msg) {
-          await reply_chat_message(userFacing, { jid, sock, msg });
+        if (jid && sock && statusMsgKey) {
+          await sock.sendMessage(jid, {
+            text: userFacing,
+            edit: statusMsgKey,
+          });
+        } else if (jid && sock && msg) {
+          await sock.sendMessage(
+            jid,
+            { text: userFacing },
+            { quoted: msg as WAMessage },
+          );
         } else if (jid && sock) {
           await sock.sendMessage(jid, { text: userFacing });
+        }
+        if (jid && sock) {
+          await this.reactToMessage(sock, jid, msg, "❌");
         }
         recordSentText(userFacing);
       } catch (sendErr) {
@@ -930,7 +1263,110 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       }
 
       return { text: "", sentTexts };
+    } finally {
+      if (activeRuns.get(sessionKey) === activeRun) {
+        activeRuns.delete(sessionKey);
+      }
+      if (jid && sock) {
+        await this.setTypingPresence(sock, jid, false);
+      }
     }
+  }
+
+  private formatAIErrorMessage(error: unknown): string {
+    const err = error as {
+      name?: string;
+      statusCode?: number;
+      message?: string;
+      cause?: { statusCode?: number; message?: string };
+    };
+    const statusCode = err?.statusCode ?? err?.cause?.statusCode;
+    const message = `${err?.message || ""} ${err?.cause?.message || ""}`.toLowerCase();
+
+    if (
+      err?.name === "TimeoutError" ||
+      err?.name === "AbortError" ||
+      message.includes("timeout") ||
+      message.includes("aborted")
+    ) {
+      return `⏱️ Model AI terlalu lama merespons (timeout). Coba lagi atau ganti model dengan \`${BotConfig.prefix}ai model glm\`.`;
+    }
+
+    if (
+      statusCode === 429 ||
+      message.includes("rate limit") ||
+      message.includes("too many requests")
+    ) {
+      return `🚦 Layanan AI sedang padat (rate limit). Tunggu sebentar lalu coba lagi, atau ganti model lewat \`${BotConfig.prefix}ai model\`.`;
+    }
+
+    if (message.includes("sumopod_api_key")) {
+      return "🔑 API key AI (SUMOPOD_API_KEY) belum diatur oleh admin.";
+    }
+
+    if (
+      message.includes("image") &&
+      (message.includes("not support") ||
+        message.includes("unsupported") ||
+        message.includes("multimodal") ||
+        message.includes("vision"))
+    ) {
+      return `🖼️ Model aktif menolak input gambar. Coba ganti model lain lewat \`${BotConfig.prefix}ai model\` atau kirim tanpa gambar.`;
+    }
+
+    return `❌ Terjadi gangguan saat menghubungi model AI. Silakan coba lagi atau ganti model lewat \`${BotConfig.prefix}ai model\`.`;
+  }
+
+  private async setTypingPresence(
+    sock: WebSocketInfo,
+    jid: string,
+    typing: boolean,
+  ): Promise<void> {
+    try {
+      if (typeof sock.sendPresenceUpdate === "function") {
+        await sock.sendPresenceUpdate(typing ? "composing" : "paused", jid);
+      }
+    } catch {
+      // Presence updates are best-effort.
+    }
+  }
+
+  private async reactToMessage(
+    sock: WebSocketInfo,
+    jid: string,
+    msg: proto.IWebMessageInfo | undefined,
+    emoji: string,
+  ): Promise<void> {
+    if (!msg?.key?.id) return;
+    try {
+      await sock.sendMessage(jid, {
+        react: {
+          text: emoji,
+          key: msg.key,
+        },
+      });
+    } catch {
+      // Reactions are best-effort.
+    }
+  }
+
+  private unwrapMessage(
+    message: proto.IMessage | null | undefined,
+  ): proto.IMessage | null | undefined {
+    if (!message) return message;
+    if (message.ephemeralMessage?.message) {
+      return this.unwrapMessage(message.ephemeralMessage.message);
+    }
+    if (message.viewOnceMessage?.message) {
+      return this.unwrapMessage(message.viewOnceMessage.message);
+    }
+    if (message.viewOnceMessageV2?.message) {
+      return this.unwrapMessage(message.viewOnceMessageV2.message);
+    }
+    if (message.documentWithCaptionMessage?.message) {
+      return this.unwrapMessage(message.documentWithCaptionMessage.message);
+    }
+    return message;
   }
 
   private async getUserPreferenceService(): Promise<UserPreferenceService> {
@@ -1075,6 +1511,26 @@ You have identified a research-heavy request. Follow these steps for maximum acc
     }
   }
 
+  private async handleCancelCommand(
+    sessionKey: string,
+    jid: string,
+    sock: WebSocketInfo,
+  ): Promise<void> {
+    const activeRun = activeRuns.get(sessionKey);
+    if (!activeRun || activeRun.cancelled) {
+      await sock.sendMessage(jid, {
+        text: "Tidak ada permintaan AI yang sedang berjalan di chat ini.",
+      });
+      return;
+    }
+
+    activeRun.cancelled = true;
+    activeRun.controller.abort();
+    await sock.sendMessage(jid, {
+      text: "🛑 Permintaan AI yang sedang berjalan dibatalkan.",
+    });
+  }
+
   private async handleModelCommand(
     user: string,
     jid: string,
@@ -1178,6 +1634,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
 
   private async handlePersonalityCommand(
     user: string,
+    sessionKey: string,
     jid: string,
     sock: WebSocketInfo,
     args: string[],
@@ -1204,7 +1661,8 @@ You have identified a research-heavy request. Follow these steps for maximum acc
 
       if (requested === "default" || requested === "reset") {
         await preferenceService.clearAIPersonalityPreference(user);
-        const endedSession = await this.conversationService.endSession(user);
+        const endedSession =
+          await this.conversationService.endSession(sessionKey);
 
         await sock.sendMessage(jid, {
           text:
@@ -1229,7 +1687,8 @@ You have identified a research-heavy request. Follow these steps for maximum acc
         user,
         requested as AIPersonality,
       );
-      const endedSession = await this.conversationService.endSession(user);
+      const endedSession =
+        await this.conversationService.endSession(sessionKey);
 
       await sock.sendMessage(jid, {
         text:
@@ -1246,9 +1705,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
     }
   }
 
-  private findLatestUserMessageIndex(
-    conversationHistory: import("../../domain/services/AIConversationService.js").AIMessage[],
-  ): number {
+  private findLatestUserMessageIndex(conversationHistory: AIMessage[]): number {
     for (let i = conversationHistory.length - 1; i >= 0; i--) {
       if (conversationHistory[i].role === "user") {
         return i;
@@ -1263,46 +1720,120 @@ You have identified a research-heavy request. Follow these steps for maximum acc
     jid: string,
     sock: WebSocketInfo,
   ): Promise<AIImageInput | null> {
-    try {
-      if (msg.message?.imageMessage) {
-        const imageBuffer = await this.downloadImageBuffer(msg, sock);
-        if (!imageBuffer) return null;
+    const inner = this.unwrapMessage(msg.message);
+    if (inner?.imageMessage) {
+      const buffer = await this.downloadImageBuffer(
+        { ...msg, message: inner },
+        sock,
+      );
+      if (!buffer) return null;
 
-        const mimeType = msg.message.imageMessage.mimetype || "image/jpeg";
-        return {
-          dataUrl: this.toDataUrl(imageBuffer, mimeType),
-          mimeType,
-        };
-      }
+      const mimeType = inner.imageMessage.mimetype || "image/jpeg";
+      return {
+        dataUrl: this.toDataUrl(buffer, mimeType),
+        mimeType,
+      };
+    }
 
-      const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-      const quoted = contextInfo?.quotedMessage;
-
-      if (!quoted?.imageMessage) {
-        return null;
-      }
-
+    const quotedContext =
+      inner?.extendedTextMessage?.contextInfo ||
+      inner?.imageMessage?.contextInfo ||
+      inner?.documentMessage?.contextInfo;
+    const quotedInner = this.unwrapMessage(quotedContext?.quotedMessage);
+    if (quotedInner?.imageMessage) {
       const quotedMsg: proto.IWebMessageInfo = {
         key: {
           remoteJid: jid,
-          fromMe: !contextInfo?.participant,
-          id: contextInfo?.stanzaId || "",
-          participant: contextInfo?.participant,
+          id: quotedContext?.stanzaId || msg.key?.id || "",
+          participant: quotedContext?.participant,
         },
-        message: quoted,
+        message: quotedInner,
       };
 
-      const imageBuffer = await this.downloadImageBuffer(quotedMsg, sock);
-      if (!imageBuffer) return null;
+      const buffer = await this.downloadImageBuffer(quotedMsg, sock);
+      if (!buffer) return null;
 
-      const mimeType = quoted.imageMessage.mimetype || "image/jpeg";
+      const mimeType = quotedInner.imageMessage.mimetype || "image/jpeg";
       return {
-        dataUrl: this.toDataUrl(imageBuffer, mimeType),
+        dataUrl: this.toDataUrl(buffer, mimeType),
         mimeType,
       };
+    }
+
+    return null;
+  }
+
+  private async extractDocumentInput(
+    msg: proto.IWebMessageInfo,
+    sock: WebSocketInfo,
+  ): Promise<{ document: AIDocumentInput | null; tooLarge: boolean }> {
+    const inner = this.unwrapMessage(msg.message);
+    let targetMsg: proto.IWebMessageInfo | null = null;
+    let docMessage: proto.Message.IDocumentMessage | null | undefined = null;
+
+    if (inner?.documentMessage) {
+      docMessage = inner.documentMessage;
+      targetMsg = { ...msg, message: inner };
+    } else {
+      const quotedContext =
+        inner?.extendedTextMessage?.contextInfo ||
+        inner?.imageMessage?.contextInfo ||
+        inner?.videoMessage?.contextInfo;
+      const quotedInner = this.unwrapMessage(quotedContext?.quotedMessage);
+      if (quotedInner?.documentMessage) {
+        docMessage = quotedInner.documentMessage;
+        targetMsg = {
+          key: {
+            remoteJid: msg.key?.remoteJid || "",
+            id: quotedContext?.stanzaId || msg.key?.id || "",
+            participant: quotedContext?.participant,
+          },
+          message: quotedInner,
+        };
+      }
+    }
+
+    if (!docMessage || !targetMsg) {
+      return { document: null, tooLarge: false };
+    }
+
+    const fileName = docMessage.fileName || "document";
+    const mimetype = docMessage.mimetype || "";
+    if (!isSupportedAIDocument(mimetype, fileName)) {
+      return { document: null, tooLarge: false };
+    }
+
+    const declaredSize = Number(docMessage.fileLength || 0);
+    if (declaredSize > MAX_AI_DOCUMENT_BYTES) {
+      return { document: null, tooLarge: true };
+    }
+
+    try {
+      const buffer = await this.downloadImageBuffer(targetMsg, sock);
+      if (!buffer) return { document: null, tooLarge: false };
+      if (buffer.length > MAX_AI_DOCUMENT_BYTES) {
+        return { document: null, tooLarge: true };
+      }
+
+      const extracted = await extractTextFromDocumentBuffer(
+        buffer,
+        mimetype,
+        fileName,
+      );
+      if (!extracted) return { document: null, tooLarge: false };
+
+      return {
+        document: {
+          fileName,
+          text: extracted.text,
+          truncated: extracted.truncated,
+          pageCount: extracted.pageCount,
+        },
+        tooLarge: false,
+      };
     } catch (error) {
-      log.error("Failed to extract image for AI multimodal input:", error);
-      return null;
+      log.error("Failed to extract text from document for AI:", error);
+      return { document: null, tooLarge: false };
     }
   }
 
@@ -1323,7 +1854,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
 
       return stream ? Buffer.from(stream) : null;
     } catch (error) {
-      log.error("Failed to download image for multimodal AI:", error);
+      log.error("Failed to download media for AI:", error);
       return null;
     }
   }
@@ -1333,15 +1864,15 @@ You have identified a research-heavy request. Follow these steps for maximum acc
   }
 
   private async handleStatusCommand(
-    user: string,
+    sessionKey: string,
     jid: string,
     sock: WebSocketInfo,
   ): Promise<void> {
-    const sessionInfo = this.conversationService.getSessionInfo(user);
+    const sessionInfo = this.conversationService.getSessionInfo(sessionKey);
 
     if (!sessionInfo.hasSession) {
       await sock.sendMessage(jid, {
-        text: "Anda tidak memiliki sesi percakapan aktif.\n\nMulai percakapan dengan mengirim pertanyaan ke AI menggunakan `!ai <pertanyaan>`.",
+        text: "Anda tidak memiliki sesi percakapan aktif di chat ini.\n\nMulai percakapan dengan mengirim pertanyaan ke AI menggunakan `!ai <pertanyaan>`.",
       });
       return;
     }
@@ -1349,30 +1880,39 @@ You have identified a research-heavy request. Follow these steps for maximum acc
     const timeRemainingMinutes = Math.ceil(
       sessionInfo.timeRemaining / (60 * 1000),
     );
+    const summaryLine = sessionInfo.hasSummary
+      ? `\n🧠 Ringkasan konteks lama: aktif`
+      : "";
     const statusText =
       `*Status Sesi Percakapan AI*\n\n` +
-      `📊 Total pesan: ${sessionInfo.messageCount}\n` +
-      `⏱️ Waktu tersisa: ${timeRemainingMinutes} menit\n` +
-      `🔄 Sesi akan diperpanjang otomatis setiap kali Anda mengirim pesan\n\n` +
-      `_Ketik \`!ai end\` untuk mengakhiri sesi_`;
+      `📊 Total pesan tersimpan: ${sessionInfo.messageCount}\n` +
+      `⏱️ Waktu tersisa: ${timeRemainingMinutes} menit${summaryLine}\n` +
+      `🔄 Sesi diperpanjang otomatis (30 menit) setiap Anda mengirim pesan\n\n` +
+      `_Ketik \`!ai end\` untuk mengakhiri sesi di chat ini_`;
 
     await sock.sendMessage(jid, { text: statusText });
   }
 
   private async handleEndCommand(
-    user: string,
+    sessionKey: string,
     jid: string,
     sock: WebSocketInfo,
   ): Promise<void> {
-    const hadSession = await this.conversationService.endSession(user);
+    const activeRun = activeRuns.get(sessionKey);
+    if (activeRun && !activeRun.cancelled) {
+      activeRun.cancelled = true;
+      activeRun.controller.abort();
+    }
+
+    const hadSession = await this.conversationService.endSession(sessionKey);
 
     if (hadSession) {
       await sock.sendMessage(jid, {
-        text: "✅ Sesi percakapan AI Anda telah diakhiri.\n\nTerima kasih telah menggunakan layanan AI! Anda dapat memulai percakapan baru kapan saja.",
+        text: "✅ Sesi percakapan AI Anda di chat ini telah diakhiri.\n\nAnda dapat memulai percakapan baru kapan saja.",
       });
     } else {
       await sock.sendMessage(jid, {
-        text: "Anda tidak memiliki sesi percakapan aktif yang dapat diakhiri.",
+        text: "Anda tidak memiliki sesi percakapan aktif di chat ini.",
       });
     }
   }
@@ -1411,78 +1951,24 @@ You have identified a research-heavy request. Follow these steps for maximum acc
 
     const normalizedText = text.toLowerCase();
 
-    // 1. Core Keywords (Indonesian & English)
-    const researchKeywords = [
-      // Indonesian
-      "research",
-      "teliti",
-      "investigasi",
-      "analisis",
-      "mendalam",
-      "cari tahu",
-      "seluk beluk",
-      "ulas tuntas",
-      "bedah materi",
-      "pelajari lebih lanjut",
-      "cek fakta",
-      "berita terbaru",
-      "perkembangan terkini",
-      "sejarah",
-      "asal usul",
-      "latar belakang",
-      "studi kasus",
-      "ekstrak",
-      "sintesis",
+    // Strict explicit deep-research triggers only (no length > 250 false positives).
+    const explicitPhrases = [
+      "riset mendalam",
+      "penelitian mendalam",
+      "analisis mendalam",
       "rangkuman mendalam",
-
-      // English
+      "investigasi",
+      "ulas tuntas",
+      "bedah tuntas",
+      "cek fakta",
+      "studi kasus",
       "deep dive",
-      "comprehensive",
-      "investigate",
-      "thorough",
-      "detailed explanation",
+      "deep research",
+      "thorough research",
+      "comprehensive analysis",
       "fact check",
-      "latest news",
-      "recent developments",
-      "scientific",
-      "academic",
-      "background",
-      "origin",
-      "history of",
-      "extract",
-      "scrap",
-      "scrape",
     ];
 
-    const hasKeyword = researchKeywords.some((keyword) =>
-      normalizedText.includes(keyword),
-    );
-
-    if (hasKeyword) return true;
-
-    // 2. Structural Clues (How/Why questions that imply depth)
-    const structuralPatterns = [
-      /^bagaimana cara kerja/i,
-      /^jelaskan secara detail/i,
-      /^apa perbedaan antara/i,
-      /^explain the difference between/i,
-      /^how does .* work/i,
-      /^what is the history of/i,
-      /^ekstrak konten/i,
-      /^extract content/i,
-      /^scrape/i,
-      /^web scraping/i,
-    ];
-
-    const hasPattern = structuralPatterns.some((pattern) =>
-      pattern.test(normalizedText),
-    );
-
-    if (hasPattern) return true;
-
-    // 3. Length heuristic (Very long questions often imply complex research needs)
-    if (text.length > 250) return true;
-
-    return false;
+    return explicitPhrases.some((phrase) => normalizedText.includes(phrase));
   }
 }

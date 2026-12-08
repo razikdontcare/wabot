@@ -1,19 +1,18 @@
-import { ToolLoopAgent, stepCountIs } from "ai";
+import { ToolLoopAgent, isStepCount, type ToolSet } from "ai";
 import type { AIProviderRoute } from "../../domain/services/AIProviderRouterService.js";
 
 export function createAskAgent(
   route: AIProviderRoute,
   instructions: string,
-  tools: ConstructorParameters<typeof ToolLoopAgent>[0]["tools"],
+  tools: ToolSet,
   stopWhenSteps = 10,
-  _isResearch = false,
 ) {
   return new ToolLoopAgent({
     id: "ask-ai-agent",
     model: route.model,
     instructions,
     tools,
-    stopWhen: stepCountIs(stopWhenSteps),
+    stopWhen: isStepCount(stopWhenSteps),
   });
 }
 
@@ -21,10 +20,10 @@ export async function runSubagentTask(
   route: AIProviderRoute,
   agentType: "researcher" | "coder" | "writer",
   task: string,
-  parentTools?: ConstructorParameters<typeof ToolLoopAgent>[0]["tools"],
+  parentTools?: ToolSet,
 ): Promise<string> {
   // 1. Select specific toolset for the agentType to prevent tool pollution
-  const subagentTools: Record<string, any> = {};
+  const subagentTools: ToolSet = {};
   if (agentType === "researcher") {
     if (parentTools?.web_search) subagentTools.web_search = parentTools.web_search;
     if (parentTools?.web_fetch) subagentTools.web_fetch = parentTools.web_fetch;
@@ -59,7 +58,7 @@ export async function runSubagentTask(
     model: route.model,
     instructions,
     tools: subagentTools,
-    stopWhen: stepCountIs(20), // 20 steps maximum for subagent tasks
+    stopWhen: isStepCount(20),
   });
 
   const result = await subagent.generate({

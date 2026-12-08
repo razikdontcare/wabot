@@ -94,6 +94,7 @@ export const BotConfig = {
   sumopodBaseUrl: normalizeOpenAICompatibleBaseUrl(process.env.SUMOPOD_BASE_URL),
   tavilyApiKey: process.env.TAVILY_API_KEY || "", // Kunci API untuk Tavily AI
   exaApiKey: process.env.EXA_API_KEY || "", // Kunci API untuk Exa AI
+  saucenaoApiKey: process.env.SAUCENAO_API_KEY || "", // Opsional: kunci API SauceNAO untuk !sauce
 
   // Pengaturan AI Model Routing (Sumopod OpenAI-compatible)
   aiDefaultModel:

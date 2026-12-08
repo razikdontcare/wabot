@@ -254,7 +254,7 @@ export class RemindCommand extends CommandInterface {
           description:
             "Ekstraksi waktu reminder dan pesan reminder dari input natural bahasa Indonesia.",
         }),
-        system:
+        instructions:
           "Kamu adalah parser reminder bahasa Indonesia. " +
           "Ekstrak waktu reminder dan pesan reminder dari input user. " +
           "Aturan: " +

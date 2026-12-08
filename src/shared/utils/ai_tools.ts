@@ -17,7 +17,11 @@ import iconv from "iconv-lite";
 import { tavily } from "@tavily/core";
 import { Exa } from "exa-js";
 import { BotConfig, log } from "../../infrastructure/config/config.js";
-import { formatResponseForWhatsApp } from "./whatsapp_formatter.js";
+import {
+  formatResponseForWhatsApp,
+  splitWhatsAppMessage,
+} from "./whatsapp_formatter.js";
+import { trackAIMessageId } from "./aiReplyTracker.js";
 import { CommandHandler } from "../../app/handlers/CommandHandler.js";
 import { WebSocketInfo } from "../types/types.js";
 import {
@@ -441,13 +445,23 @@ export async function web_fetch(
       const chunks: Uint8Array[] = [];
 
       if (response.body) {
-        for await (const chunk of response.body) {
-          chunks.push(chunk as Uint8Array);
-          size += (chunk as Uint8Array).length;
-          if (size > MAX_SIZE) {
-            log.warn(`Response exceeded 5MB size cap. Truncating stream.`);
-            break;
+        const reader = response.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              size += value.length;
+              if (size > MAX_SIZE) {
+                log.warn(`Response exceeded 5MB size cap. Truncating stream.`);
+                await reader.cancel();
+                break;
+              }
+            }
           }
+        } finally {
+          reader.releaseLock();
         }
       }
 
@@ -853,7 +867,11 @@ export async function send_chat_message(
   }
 
   const formattedText = formatResponseForWhatsApp(cleanText);
-  await context.sock.sendMessage(context.jid, { text: formattedText });
+  const chunks = splitWhatsAppMessage(formattedText);
+  for (const chunk of chunks) {
+    const sent = await context.sock.sendMessage(context.jid, { text: chunk });
+    trackAIMessageId(sent?.key?.id);
+  }
   return "Pesan berhasil dikirim.";
 }
 
@@ -868,11 +886,15 @@ export async function reply_chat_message(
   }
 
   const formattedText = formatResponseForWhatsApp(cleanText);
-  await context.sock.sendMessage(
-    context.jid,
-    { text: formattedText },
-    { quoted: context.msg as WAMessage },
-  );
+  const chunks = splitWhatsAppMessage(formattedText);
+  for (const [index, chunk] of chunks.entries()) {
+    const sent = await context.sock.sendMessage(
+      context.jid,
+      { text: chunk },
+      index === 0 ? { quoted: context.msg as WAMessage } : undefined,
+    );
+    trackAIMessageId(sent?.key?.id);
+  }
 
   return "Balasan berhasil dikirim.";
 }
@@ -1024,7 +1046,8 @@ export async function send_chat_media(
   const quoted: MiscMessageGenerationOptions | undefined = params.reply
     ? { quoted: context.msg as WAMessage }
     : undefined;
-  await context.sock.sendMessage(context.jid, payload, quoted);
+  const sent = await context.sock.sendMessage(context.jid, payload, quoted);
+  trackAIMessageId(sent?.key?.id);
 
   return `Media ${params.mediaType} berhasil dikirim.`;
 }

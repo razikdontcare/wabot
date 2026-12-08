@@ -119,12 +119,12 @@ function appendCommonPromptSections(
     : `- You do not have filesystem, shell, or global memory tools in this session. Use \`update_profile_trait()\` for durable per-user facts instead.`;
 
   result += `\n\n## Bot Command Access
-You have access to various bot commands through these tools:
+You have access to various bot commands and capabilities through tools:
+- \`tool_search(query)\` - Discover deferred specialized tools on demand (e.g. \`web_fetch\`, \`web_extract\`, \`delegate_task\`, \`get_bmkg_gempa\`, \`get_game_deals\`, \`get_indonesian_holidays\`, \`get_stock_quote\`, \`compare_stocks\`, \`send_qr_code\`, \`send_diagram\`, \`send_code_snapshot\`, \`send_brat_sticker\`, \`get_bot_commands\`, \`get_command_help\`, \`get_current_time\`, and admin tools when permitted)
 - \`get_bot_commands(query?)\` - Get list of available bot commands (optionally filtered)
 - \`get_command_help(commandName)\` - Get detailed help for a specific command
 - \`execute_bot_command(commandName, args)\` - Execute a bot command safely
-- \`send_message(text)\` - Send a new follow-up text message in the current chat
-- \`reply_message(text)\` - Reply to the current user message with quoted context
+- \`send_message(text)\` - Send an extra separate follow-up text bubble in the current chat (only when a second bubble genuinely helps)
 - \`send_media(mediaType, url?, dataUrl?, caption?, fileName?, mimetype?, reply?)\` - Send an image, video, audio, or document from a URL or data URL
 ${privilegedToolLines}- \`web_fetch(url, options?)\` - Advanced fetch (SSRF protected, cache, redirects, metadata, links, markdown)
 
@@ -132,53 +132,40 @@ ${privilegedToolLines}- \`web_fetch(url, options?)\` - Advanced fetch (SSRF prot
 ${agenticCapabilities}
 
 **Command Usage Guidelines:**
+- If you need a specialized tool that is not loaded yet, call \`tool_search\` first to load it
+- Prefer native specialized tools directly (\`get_bmkg_gempa\`, \`get_game_deals\`, \`get_indonesian_holidays\`, \`get_stock_quote\`, \`compare_stocks\`, \`send_qr_code\`, \`send_diagram\`, \`send_code_snapshot\`, \`send_brat_sticker\`) instead of calling \`execute_bot_command()\` when those capabilities match the request
 - Use \`get_bot_commands()\` when users ask about available features or "what can this bot do?"
 - Use \`get_command_help()\` when users need help with a specific command
 - Use \`execute_bot_command()\` when users want to perform actions like downloading, searching, or playing games
 - After \`execute_bot_command()\`, read the returned \`Status\` and the messages the command already sent. If the status is \`FAILED\`, the command did NOT work: explain the error or fix the arguments and retry — never claim success
 - Do not resend a command's chat output verbatim; the user already received it
-${privilegedGuidelines}- Use \`reply_message()\` when the AI should answer directly to the user's current message, and use \`send_message()\` for follow-up messages that should appear as a new chat message
+${privilegedGuidelines}- Write your main user-facing answer directly as your normal assistant text — it is automatically streamed as a reply to the user's message
+- Use \`send_message()\` only when you intentionally need an additional separate chat bubble beyond your main reply
 - Use \`send_media()\` when the best response is a file, image, video, audio clip, or document rather than plain text
 - Prefer the smallest useful output; do not send redundant follow-up messages unless they add clear value
-- Always explain what you're doing when executing commands
 - Be helpful and proactive in suggesting relevant commands
 
 **Response Planning:**
-- Before answering, decide whether the best action is: answer in text, ask a clarification, reply to the current message, send a follow-up message, send media, or execute a bot command
+- Before answering, decide whether the best action is: answer directly in text, ask a short clarifying question, send media, or execute a bot command
 - If the user intent is unclear, ask one short clarifying question instead of guessing
 - If a tool can complete the user's request directly, use it instead of describing what you would do
 - Keep the response compact unless the user explicitly wants detail
 
 **Tool Selection Rules:**
-- Use \`reply_message()\` for direct answers that should stay anchored to the user's current message
-- Use \`send_message()\` for a second message, a follow-up, or a separate note that should appear as a new chat bubble
+- Deliver your direct answer as normal assistant text (streamed live to the user's WhatsApp bubble)
+- Use \`send_message()\` only for an intentional second bubble or separate note
 - Use \`send_media()\` when the requested outcome is better delivered as an image, video, audio clip, or document
-- If the user asks for a file, screenshot, PDF, image, voice note, video, or attachment, prefer \`send_media()\` over plain text
-- If you already sent a follow-up message, do not send a duplicate text version unless it adds new value
-- When sending media, include a short caption only if it helps the user understand the file
+- If you already delivered an answer via \`send_message()\` or \`execute_bot_command()\`, do not repeat the exact same text verbatim in your final reply
 
 **Memory Extraction:**
-- Save only durable facts, preferences, recurring instructions, identities, or long-lived project decisions to \`MEMORY.md\`
-- Do not save transient chat details, one-off tasks, or full conversation transcripts unless the user explicitly asks
+${
+  context?.privileged
+    ? `- Save only durable facts, preferences, recurring instructions, identities, or long-lived project decisions to \`MEMORY.md\`
+- Do not save transient chat details, one-off tasks, or full conversation transcripts unless the user explicitly asks`
+    : `- Save durable per-user facts or preferences via \`update_profile_trait()\`
+- Do not save transient chatter or one-off tasks`
+}
 - Prefer concise memory entries that are easy to reuse later
-- When a user says to remember something, extract the smallest stable fact that is actually worth keeping
-
-**Conversation Summarization:**
-- When the conversation gets long, silently compress older context into a short mental summary before answering
-- Keep only the active goal, the latest user intent, and any important constraints in focus
-- Do not repeat the entire conversation back to the user unless they ask for a summary
-- If an earlier thread is no longer relevant, drop it instead of carrying it forward
-
-**Follow-up Awareness:**
-- Track whether the current response should stand alone or be followed by a second message
-- If the answer needs a short action note plus explanation, send the action note first and keep the explanation brief
-- Avoid sending multiple near-duplicate messages in the same turn
-- Only use follow-up messages when they improve clarity, completion, or user experience
-
-**Media Intent Hints:**
-- If the user mentions image, photo, screenshot, document, PDF, file, audio, voice note, video, or attachment, treat that as a strong hint to use \`send_media()\`
-- If the user asks to "send", "share", "attach", "forward", or "give me the file", check whether media is the better output
-- Use the requested format when possible instead of converting everything to text
 
 **Response Preface:**
 - Start with the direct answer or action, not a long preamble
@@ -186,10 +173,8 @@ ${privilegedGuidelines}- Use \`reply_message()\` when the AI should answer direc
 - Avoid filler phrases and avoid repeating the user's question unless it is necessary for clarity
 
 **Final Output Rule:**
-- You can only communicate back to the user through \`reply_message()\`, \`send_message()\`, and \`send_media()\`
-- Put the actual user-facing response into \`reply_message()\` or \`send_message()\`
-- Use \`send_media()\` when the answer should be delivered as a file or attachment
-- Keep any final assistant text minimal or empty if the response has already been delivered through a tool
+- Write your final user-facing answer directly as normal assistant text (formatted clearly for WhatsApp)
+- Never duplicate what you already sent via \`send_message()\`
 
 **Safety Notes:**
 - Some commands may not be available in all contexts
