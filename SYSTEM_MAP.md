@@ -16,7 +16,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
   - `baileys`: WhatsApp Web API
   - `hono`: Web framework for API and dashboard
   - `mongodb`: Persistence (auth, sessions, config, stats)
-  - `ai`, `@ai-sdk/google`, `@ai-sdk/groq`, `@ai-sdk/deepseek`: AI integration
+  - `ai`, `@ai-sdk/openai-compatible`: AI integration (Sumopod OpenAI-compatible gateway)
   - `sharp`, `jimp`: Image processing
   - `node-cron`: Task scheduling
   - `zod`: Schema validation
@@ -25,15 +25,14 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | Variable | Description |
 | :--- | :--- |
 | `MONGO_URI` | MongoDB connection string |
-| `GROQ_API_KEY` | API key for Groq AI |
-| `GOOGLE_GENERATIVE_AI_API_KEY` | API key for Google Generative AI |
+| `SUMOPOD_API_KEY` | API key for Sumopod AI (OpenAI-compatible) |
+| `SUMOPOD_BASE_URL` | Base URL for Sumopod AI (default: `https://ai.sumopod.com/v1`) |
+| `AI_MODEL` | Default AI model key or ID (`glm`/`glm-5.3-flash` default, `deepseek`/`deepseek-v4.1-flash-1017:tencent`) |
 | `TAVILY_API_KEY` | API key for Tavily search |
 | `EXA_API_KEY` | API key for Exa search and extract (primary) |
 | `API_USERNAME` | Username for Hono API basic auth |
 | `API_PASSWORD` | Password for Hono API basic auth |
-| `AI_PROVIDER` | AI provider routing (google, groq, openrouter, deepseek, auto) |
 | `DASHBOARD_PORT` | Port for the Hono dashboard (default: 5000) |
-| `DEEPSEEK_API_KEY` | API key for DeepSeek AI (VIP-only provider) |
 | `SEND_MESSAGE_MAX_LENGTH` | Max characters for `/api/send-message` text (default: 4096) |
 | `SEND_MESSAGE_RATE_MAX` | Max `/api/send-message` requests per IP per window (default: 60) |
 | `SEND_MESSAGE_RATE_WINDOW_MS` | Rate-limit window for `/api/send-message` in ms (default: 60000) |
@@ -67,7 +66,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | Path | Purpose | Exports | #layer | #domain |
 | :--- | :--- | :--- | :--- | :--- |
 | `src/domain/services/AIConversationService.ts` | Manages AI chat history and context | `AIConversationService` | #domain | #ai |
-| `src/domain/services/AIProviderRouterService.ts` | Routes requests to different AI providers | `AIProviderRouterService` | #domain | #ai |
+| `src/domain/services/AIProviderRouterService.ts` | Routes AI requests to Sumopod OpenAI-compatible models (`glm-5.3-flash` default, `deepseek-v4.1-flash-1017:tencent`) | `AIProviderRouterService`, `AIProviderName`, `AIProviderRoute` | #domain | #ai |
 | `src/domain/services/AIResponseService.ts` | Generates AI responses | `AIResponseService` | #domain | #ai |
 | `src/domain/services/BotConfigService.ts` | Manages dynamic bot configuration in DB | `BotConfigService` | #domain | #config |
 | `src/domain/models/CommandDefinition.ts` | Types, Zod schemas, name/alias rules and constants for stored commands (custom commands + built-in overrides) | `CORE_COMMAND_NAMES`, `COMMAND_NAME_PATTERN`, `MAX_COMMAND_RESPONSE_LENGTH`, `createCustomCommandSchema`, `updateCustomCommandSchema`, `updateBuiltinCommandSchema`, `CustomCommandDefinition`, `StoredCommandRecord` | #domain | #config |
@@ -128,6 +127,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `src/shared/utils/soundSticker.ts` | Uploads sticker and audio media through Baileys and adds protobuf wrapper 134 when encoding outbound sound stickers. Uses the shared socket type and app logger | `MAX_SOUND_STICKER_BYTES`, `installSoundStickerEncoder`, `sendSoundSticker` | #shared | #utils |
 | `tests/soundSticker.test.ts` | Verifies sound-sticker wire bytes, linked-device envelopes, standalone audio conversion, media uploads, and BSON retry data using the sticker processor and adapter | N/A | #tests | #utils |
 | `tests/stickerAudioReplies.test.ts` | Checks draft ownership, expiration, and single use through the audio-reply handlers | N/A | #tests | #utils |
+| `tests/aiProviderRouter.test.ts` | Verifies Sumopod OpenAI-compatible URL normalization, model alias resolution, default/selected routing, and missing API key error handling | N/A | #tests | #ai |
 | `src/shared/utils/sourcePaths.ts` | Resolves worker-only modules from the TypeScript sources (`src/...`) instead of a compiled `dist/` layout | `resolveSourceModule`, `resolveWorkerScriptPath` | #shared | #utils |
 | `src/shared/utils/commandLoader.ts` | Runtime-agnostic discovery of built-in command classes at boot: lists `.ts`/`.js` files (skips `.d.ts`/subdirectories) and dynamically imports each `static commandInfo` (dedupes names, warns on invalid exports) | `selectCommandFiles`, `loadBuiltinCommands` | #shared | #utils |
 | `src/shared/utils/commandTemplates.ts` | Renders and validates admin-managed `{{placeholder}}` response templates (`args`, `arg1`…`arg9`, `user`, `chat`, `prefix`, `botname`, `date`, `time`, `command`) | `COMMAND_TEMPLATE_PLACEHOLDERS`, `renderCommandTemplate`, `validateCommandTemplate`, `CommandTemplateContext` | #shared | #utils |
@@ -191,7 +191,7 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **Global State**: `globalThis.__botClient` used to share bot instance with API.
 - **Gotcha**: `getMongoClient` uses a promise-based lock to prevent `MongoNotConnectedError` during concurrent initialization.
 - **Gotcha**: To prevent `MongoNotConnectedError` when the database client is recreated, avoid caching `db` or `collection` objects in asynchronous closures; fetch them dynamically from the active client on each request.
-- **Convention**: VIP-only providers (e.g. `deepseek`) are gated in `AskAICommand.handleProviderCommand` — the router itself is provider-agnostic.
+- **Convention**: AI routing uses Sumopod's OpenAI-compatible endpoint (`https://ai.sumopod.com/v1`) via `@ai-sdk/openai-compatible`. `AI_MODELS` in `src/infrastructure/config/config.ts` is the single source of truth for available models (`resolveAIModelKey`, `AI_MODEL_KEYS`, and `!ai model` usage strings derive from it automatically); `DEFAULT_AI_MODEL_KEY` is `"glm"` (`glm-5.3-flash`). Users switch via `!ai model <key|default>` (`!ai provider` kept as alias).
 - **Gotcha**: `POST /api/send-message` normalizes bare E.164 numbers to `@s.whatsapp.net` and only accepts `@s.whatsapp.net`/`@lid`/`@g.us`/`@broadcast`/`@newsletter` suffixes; it is rate limited in-memory per IP (see `docs/SEND_MESSAGE_API.md`).
 - **Runtime**: Production/Docker run `bun src/index.ts` directly (Bun `1.3.14`). There is no compile step and no `dist/`; `bun run typecheck` is `tsc --noEmit` only. Keep relative imports with `.js` extensions — Bun resolves them to `.ts`.
 - **Sound stickers**: Baileys 7.1.1 (`protococktail`) still routes the outgoing object as ordinary sticker media. The encoder wraps it in field 134 (`audioStickerMessage`) just before serialization and uses the stored audio metadata for retries ([Baileys #2932](https://github.com/WhiskeySockets/Baileys/issues/2932)).
@@ -254,3 +254,5 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **2026-11-26** [minor] (agent/01a21754-4212-7f93-8b07-e2ad8360a330): Added `sticker --audio` to send animated WebP stickers with audio from the source video.
 - **2026-11-26** [minor] (agent/01a21754-4212-7f93-8b07-e2ad8360a330): Extended `sticker --audio` to pair an image or an existing WebP sticker with a separate voice note or audio file.
 - **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Upgraded `baileys` from `v7.0.0-rc13` to `^7.1.1` (and `jimp` to `^1.6.1`), removed unused dependencies (`@gradio/client`, `mysql-baileys`, `qrcode-terminal`), hardened `BotClient` `getMessage`/`saveMessageToDb` with `fromMe` filtering (`GHSA-mchp-4q3r-rw7m`), replaced internal `baileys/lib/Utils/logger.js` import with a silent `SocketConfig["logger"]`, and replaced the undeclared `protobufjs/minimal.js` import in `tests/soundSticker.test.ts` with `proto.Message.decode`.
+- **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Migrated AI routing from Groq/Google/OpenRouter/DeepSeek SDKs to Sumopod OpenAI-compatible (`@ai-sdk/openai-compatible` v2, base URL `https://ai.sumopod.com/v1`) with `glm-5.3-flash` (default) and `deepseek-v4.1-flash-1017:tencent` (both multimodal), updated `!ai model` (with `!ai provider` alias), redacted `sumopodApiKey` in `/api/config`, and added `tests/aiProviderRouter.test.ts`.
+- **2026-12-08** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Made `resolveAIModelKey`, `AskAICommand` `!ai model` help/usage text, and `tests/aiProviderRouter.test.ts` derive dynamically from `AI_MODELS` in `config.ts` so adding or removing models only requires editing `AI_MODELS`.

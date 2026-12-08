@@ -7,22 +7,55 @@ config(); // Load environment variables from .env file
 
 // Define all possible roles here
 export type UserRole = "admin" | "moderator" | "vip";
-export type AIProviderPreference = "groq" | "google" | "openrouter" | "deepseek" | "auto";
 
-function resolveAIProviderPreference(): AIProviderPreference {
-  const raw = (process.env.AI_PROVIDER || "deepseek").toLowerCase();
+export const SUMOPOD_DEFAULT_BASE_URL = "https://ai.sumopod.com/v1";
 
-  if (
-    raw === "google" ||
-    raw === "auto" ||
-    raw === "groq" ||
-    raw === "openrouter" ||
-    raw === "deepseek"
-  ) {
-    return raw;
+export const AI_MODELS = {
+  glm: "glm-5.3-flash",
+  deepseek: "deepseek-v4.1-flash-1017:tencent",
+  gpt: "gpt-6-luna",
+  hy4: "hy4-flash",
+  qwen: "qwen3.8-flash",
+  claude: "claude-haiku-5-5",
+  minimax: "MiniMax-M3.1-Flash"
+} as const;
+
+export type AIModelKey = keyof typeof AI_MODELS;
+export type AIModelId = (typeof AI_MODELS)[AIModelKey];
+export const AI_MODEL_KEYS = Object.keys(AI_MODELS) as AIModelKey[];
+export const DEFAULT_AI_MODEL_KEY: AIModelKey = "glm";
+
+export function resolveAIModelKey(raw?: string | null): AIModelKey | null {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return null;
+
+  for (const [key, modelId] of Object.entries(AI_MODELS) as [
+    AIModelKey,
+    AIModelId,
+  ][]) {
+    if (
+      normalized === key.toLowerCase() ||
+      normalized === modelId.toLowerCase()
+    ) {
+      return key;
+    }
   }
 
-  return "deepseek";
+  return null;
+}
+
+export function normalizeOpenAICompatibleBaseUrl(raw?: string): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return SUMOPOD_DEFAULT_BASE_URL;
+
+  try {
+    const parsed = new URL(trimmed);
+    const cleanedPath = parsed.pathname.replace(/\/+$/, "");
+    parsed.pathname = cleanedPath === "" ? "/v1" : cleanedPath;
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
 }
 
 // Default configuration - sensitive data remains in environment variables
@@ -57,20 +90,14 @@ export const BotConfig = {
   },
 
   // Pengaturan API (tetap di environment variables untuk keamanan)
-  groqApiKey: process.env.GROQ_API_KEY || "", // Kunci API untuk Groq AI
-  googleGenerativeAiApiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY || "", // Kunci API untuk Google Generative AI
+  sumopodApiKey: process.env.SUMOPOD_API_KEY || "", // Kunci API untuk Sumopod AI (OpenAI-compatible)
+  sumopodBaseUrl: normalizeOpenAICompatibleBaseUrl(process.env.SUMOPOD_BASE_URL),
   tavilyApiKey: process.env.TAVILY_API_KEY || "", // Kunci API untuk Tavily AI
   exaApiKey: process.env.EXA_API_KEY || "", // Kunci API untuk Exa AI
 
-  // Pengaturan AI Provider Routing
-  aiProvider: resolveAIProviderPreference(), // groq | google | openrouter | deepseek | auto
-  aiModelGroq:
-    process.env.AI_MODEL_GROQ || process.env.AI_MODEL || "openai/gpt-oss-120b",
-  aiModelGoogle: process.env.AI_MODEL_GOOGLE || "gemma-4-26b-a4b-it",
-  aiModelOpenRouter: process.env.AI_MODEL_OPENROUTER || "openrouter/owl-alpha",
-  aiModelDeepSeek: process.env.AI_MODEL_DEEPSEEK || "deepseek-flash",
-  aiMultimodalModelGoogle:
-    process.env.AI_MULTIMODAL_MODEL_GOOGLE || "gemma-4-26b-a4b-it",
+  // Pengaturan AI Model Routing (Sumopod OpenAI-compatible)
+  aiDefaultModel:
+    resolveAIModelKey(process.env.AI_MODEL) ?? DEFAULT_AI_MODEL_KEY,
 
   // Pesan respons
   messages: {

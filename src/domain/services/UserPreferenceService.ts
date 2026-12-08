@@ -1,6 +1,9 @@
 import { Collection, MongoClient } from "mongodb";
-import { BotConfig } from "../../infrastructure/config/config.js";
-import type { AIProviderPreference } from "../../infrastructure/config/config.js";
+import {
+  BotConfig,
+  resolveAIModelKey,
+  type AIModelKey,
+} from "../../infrastructure/config/config.js";
 import {
   resolveAIPersonality,
   type AIPersonality,
@@ -13,7 +16,7 @@ export interface UserPreference {
   nickname?: string;
   notifications?: boolean;
   customAliases?: Record<string, string>;
-  aiProviderPreference?: AIProviderPreference;
+  aiModelPreference?: AIModelKey;
   aiPersonalityPreference?: AIPersonality;
   stickerAuthor?: string;
   stickerPack?: string;
@@ -71,36 +74,22 @@ export class UserPreferenceService {
     );
   }
 
-  async getAIProviderPreference(
-    user: string,
-  ): Promise<AIProviderPreference | null> {
+  async getAIModelPreference(user: string): Promise<AIModelKey | null> {
     const preference = await this.get(user);
-    const value = preference?.aiProviderPreference;
-
-    if (
-      value === "groq" ||
-      value === "google" ||
-      value === "openrouter" ||
-      value === "deepseek" ||
-      value === "auto"
-    ) {
-      return value;
-    }
-
-    return null;
+    return resolveAIModelKey(preference?.aiModelPreference);
   }
 
-  async setAIProviderPreference(
+  async setAIModelPreference(
     user: string,
-    provider: AIProviderPreference,
+    model: AIModelKey,
   ): Promise<void> {
-    await this.set(user, { aiProviderPreference: provider });
+    await this.set(user, { aiModelPreference: model });
   }
 
-  async clearAIProviderPreference(user: string): Promise<void> {
+  async clearAIModelPreference(user: string): Promise<void> {
     await this.collection.updateOne(
       { user },
-      { $unset: { aiProviderPreference: "" } },
+      { $unset: { aiModelPreference: "", aiProviderPreference: "" } },
     );
   }
 

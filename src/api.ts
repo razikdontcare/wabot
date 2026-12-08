@@ -569,7 +569,9 @@ app.get("/api/config", async (c) => {
     // Remove sensitive data from response
     const safeConfig = {
       ...config,
-      groqApiKey: config.groqApiKey ? "***" : undefined,
+      sumopodApiKey: config.sumopodApiKey ? "***" : undefined,
+      tavilyApiKey: config.tavilyApiKey ? "***" : undefined,
+      exaApiKey: config.exaApiKey ? "***" : undefined,
     };
 
     return c.json(safeConfig);
@@ -585,7 +587,9 @@ app.post("/api/config", async (c) => {
     const configService = await getBotConfigService();
 
     // Remove sensitive fields that shouldn't be updated via API
-    delete updates.groqApiKey;
+    delete updates.sumopodApiKey;
+    delete updates.tavilyApiKey;
+    delete updates.exaApiKey;
     delete updates.sessionName;
 
     const success = await configService.updateConfig(updates, "api");
