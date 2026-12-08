@@ -2,8 +2,8 @@
 
 ## Metadata
 - **map_version**: 1.3.0
-- **last_updated**: 2026-11-26
-- **last_updated_by**: agent/01a21754-4212-7f93-8b07-e2ad8360a330
+- **last_updated**: 2026-12-08
+- **last_updated_by**: agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e
 
 ## Project Overview
 WhatsApp bot with AI integration and modular command system. Built with TypeScript/Bun, using Baileys for WhatsApp connectivity and Hono for the API dashboard. Production and Docker execute the TypeScript sources directly (`bun src/index.ts`); there is no compile step and no `dist/` build. Built-in command classes ship as code, while admins can manage data-only custom commands and built-in overrides from the web console (Mongo-backed).
@@ -194,7 +194,8 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **Convention**: VIP-only providers (e.g. `deepseek`) are gated in `AskAICommand.handleProviderCommand` — the router itself is provider-agnostic.
 - **Gotcha**: `POST /api/send-message` normalizes bare E.164 numbers to `@s.whatsapp.net` and only accepts `@s.whatsapp.net`/`@lid`/`@g.us`/`@broadcast`/`@newsletter` suffixes; it is rate limited in-memory per IP (see `docs/SEND_MESSAGE_API.md`).
 - **Runtime**: Production/Docker run `bun src/index.ts` directly (Bun `1.3.14`). There is no compile step and no `dist/`; `bun run typecheck` is `tsc --noEmit` only. Keep relative imports with `.js` extensions — Bun resolves them to `.ts`.
-- **Sound stickers**: Baileys 7.0.0-rc13 routes the outgoing object as ordinary sticker media. The encoder wraps it in field 134 just before serialization and uses the stored audio metadata for retries ([Baileys #2932](https://github.com/WhiskeySockets/Baileys/issues/2932)).
+- **Sound stickers**: Baileys 7.1.1 (`protococktail`) still routes the outgoing object as ordinary sticker media. The encoder wraps it in field 134 (`audioStickerMessage`) just before serialization and uses the stored audio metadata for retries ([Baileys #2932](https://github.com/WhiskeySockets/Baileys/issues/2932)).
+- **Retry receipt safety**: Per Baileys 7.0.2+ (`GHSA-mchp-4q3r-rw7m`), `BotClient.saveMessageToDb` persists `fromMe` and `getMessage` filters by `key.fromMe` whenever provided so retry receipts never re-send received messages as the bot's own.
 - **Separate sticker audio**: The bot keeps the source message reference in a two-minute in-memory draft. It only consumes an audio reply from the same sender and chat that quotes the prompt, independently of game and PDF sessions.
 - **Command discovery**: Built-in commands are TypeScript classes in `src/app/commands/` exposing `static commandInfo`, discovered at boot by `commandLoader` (`.ts`/`.js`, `.d.ts` and subdirectories skipped). Worker-only modules resolve from `src/` through `sourcePaths`. New command *behaviour* always ships as code.
 - **Web command management**: `CommandRegistryService` merges code commands with Mongo overrides/custom commands; the `getCommandRegistry()` singleton is shared by `CommandHandler` and the HTTP API, so writes refresh the in-process cache synchronously while other replicas pick changes up within the 30 s cache TTL.
@@ -252,3 +253,4 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **2026-11-11** [minor] (agent/runtime-migration): Added Mongo-backed web command management: `CommandRegistryService` + `bot_commands` collection merge built-in code commands with admin overrides and data-only custom commands (`{{placeholder}}` response templates, 1–4096 chars), shared through a `getCommandRegistry()` singleton between the bot and the API (immediate in-process refresh, 30 s cross-replica TTL). Exposed six `/api/commands` routes and a Commands section in the `/admin` console, with Basic Auth, collision/template validation and no code execution from the UI. Added `docs/COMMANDS.md`.
 - **2026-11-26** [minor] (agent/01a21754-4212-7f93-8b07-e2ad8360a330): Added `sticker --audio` to send animated WebP stickers with audio from the source video.
 - **2026-11-26** [minor] (agent/01a21754-4212-7f93-8b07-e2ad8360a330): Extended `sticker --audio` to pair an image or an existing WebP sticker with a separate voice note or audio file.
+- **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Upgraded `baileys` from `v7.0.0-rc13` to `^7.1.1` (and `jimp` to `^1.6.1`), removed unused dependencies (`@gradio/client`, `mysql-baileys`, `qrcode-terminal`), hardened `BotClient` `getMessage`/`saveMessageToDb` with `fromMe` filtering (`GHSA-mchp-4q3r-rw7m`), replaced internal `baileys/lib/Utils/logger.js` import with a silent `SocketConfig["logger"]`, and replaced the undeclared `protobufjs/minimal.js` import in `tests/soundSticker.test.ts` with `proto.Message.decode`.
