@@ -33,7 +33,7 @@ export class RpgWorldService {
           description:
             "World bible for an Indonesian folklore-fantasy text RPG: title, region, premise, tone, factions, NPCs.",
         }),
-        system:
+        instructions:
           "Kamu penulis dunia untuk game teks fantasi rakyat Indonesia. " +
           "Buat dunia baru yang terasa lokal dan sedikit mistis (rimba, pasar tua, candi, pusaka, dukun, makhluk halus). " +
           "Aturan: " +

@@ -28,6 +28,7 @@ import {
 import NodeCache from "node-cache";
 import { setCommandHandler } from "../../shared/utils/ai_tools.js";
 import { installSoundStickerEncoder } from "../../shared/utils/soundSticker.js";
+import { isTrackedAIMessageId } from "../../shared/utils/aiReplyTracker.js";
 
 // Import the broadcast function
 
@@ -462,6 +463,33 @@ export class BotClient {
                 this.sock!,
                 m,
               );
+              continue;
+            }
+
+            // Reply-to-bot continuation: direct replies to a bubble sent by !ai
+            // continue the AI conversation seamlessly in both DM and groups
+            // (skipped when user has an active game/PDF session).
+            if (!session) {
+              const quotedAiId = this.extractQuotedStanzaId(m.message);
+              const hasFollowUpInput = Boolean(
+                baseText.trim() || this.hasSupportedAIMedia(m.message),
+              );
+              if (
+                quotedAiId &&
+                isTrackedAIMessageId(quotedAiId) &&
+                hasFollowUpInput
+              ) {
+                const routedCommand = baseText.trim()
+                  ? `${config.prefix}ai ${baseText.trim()}`
+                  : `${config.prefix}ai`;
+                await this.commandHandler.handleCommand(
+                  routedCommand,
+                  baseJid,
+                  baseUser,
+                  this.sock!,
+                  m,
+                );
+              }
             }
           }
         } catch (error) {
@@ -532,6 +560,49 @@ export class BotClient {
       message.templateButtonReplyMessage?.selectedId ||
       ""
     );
+  }
+
+  private unwrapMessage(
+    message: proto.IMessage | null | undefined,
+  ): proto.IMessage | null | undefined {
+    if (!message) return message;
+    if (message.viewOnceMessage?.message) {
+      return this.unwrapMessage(message.viewOnceMessage.message);
+    }
+    if (message.viewOnceMessageV2?.message) {
+      return this.unwrapMessage(message.viewOnceMessageV2.message);
+    }
+    if (message.viewOnceMessageV2Extension?.message) {
+      return this.unwrapMessage(message.viewOnceMessageV2Extension.message);
+    }
+    if (message.ephemeralMessage?.message) {
+      return this.unwrapMessage(message.ephemeralMessage.message);
+    }
+    if (message.documentWithCaptionMessage?.message) {
+      return this.unwrapMessage(message.documentWithCaptionMessage.message);
+    }
+    return message;
+  }
+
+  private extractQuotedStanzaId(
+    message: proto.IMessage | null | undefined,
+  ): string | undefined {
+    const inner = this.unwrapMessage(message);
+    if (!inner) return undefined;
+    return (
+      inner.extendedTextMessage?.contextInfo?.stanzaId ||
+      inner.imageMessage?.contextInfo?.stanzaId ||
+      inner.videoMessage?.contextInfo?.stanzaId ||
+      inner.documentMessage?.contextInfo?.stanzaId ||
+      undefined
+    );
+  }
+
+  private hasSupportedAIMedia(
+    message: proto.IMessage | null | undefined,
+  ): boolean {
+    const inner = this.unwrapMessage(message);
+    return Boolean(inner?.imageMessage || inner?.documentMessage);
   }
 
   private extractCommandFromMention(

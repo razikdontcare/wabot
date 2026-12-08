@@ -1,34 +1,60 @@
-import { getMongoClient, getActiveMongoClient } from '../../infrastructure/config/mongo.js';
-import { Collection, Db } from 'mongodb';
-import { BotConfig, log } from '../../infrastructure/config/config.js';
+import { generateText } from "ai";
+import { Collection } from "mongodb";
+import { BotConfig, log } from "../../infrastructure/config/config.js";
+import {
+  getActiveMongoClient,
+  getMongoClient,
+} from "../../infrastructure/config/mongo.js";
+import { AIProviderRouterService } from "./AIProviderRouterService.js";
 
 export interface AIMessage {
-  role: 'user' | 'assistant' | 'tool';
+  role: "user" | "assistant" | "tool";
   content: string;
   timestamp: number;
   tool_call_id?: string; // Optional ID for tool calls
 }
 
 export interface AIConversationSession {
-  userId: string;
+  userId: string; // Session key (scoped as `${jid}:${user}` for chat isolation)
   messages: AIMessage[];
+  summary?: string;
   lastActivity: number;
   createdAt: number;
   expiresAt: number;
 }
 
+export function buildConversationSessionKey(
+  jid: string,
+  user: string,
+): string {
+  return `${jid}:${user}`;
+}
+
+function toEpochMs(value: number | Date | undefined): number {
+  if (typeof value === "number") return value;
+  if (value instanceof Date) return value.getTime();
+  return 0;
+}
+
 export class AIConversationService {
   private static instance: AIConversationService | null = null;
-  private static readonly SESSION_TIMEOUT = 10 * 60 * 1000; // 10 minutes
+  private static readonly SESSION_TIMEOUT = 30 * 60 * 1000; // 30 minutes
+  private static readonly SUMMARIZE_TRIGGER_MESSAGES = 24;
+  private static readonly KEEP_RECENT_MESSAGES = 12;
+
   private sessions: Map<string, AIConversationSession> = new Map();
+  private summarizingKeys: Set<string> = new Set();
   private initialized: boolean = false;
   private cleanupInterval: NodeJS.Timeout | null = null;
 
   private get conversationCollection(): Collection | null {
     try {
       const client = getActiveMongoClient();
-      const dbName = process.env.NODE_ENV === 'production' ? BotConfig.sessionName : `${BotConfig.sessionName}_dev`;
-      return client.db(dbName).collection('ai_conversations');
+      const dbName =
+        process.env.NODE_ENV === "production"
+          ? BotConfig.sessionName
+          : `${BotConfig.sessionName}_dev`;
+      return client.db(dbName).collection("ai_conversations");
     } catch {
       return null;
     }
@@ -52,51 +78,43 @@ export class AIConversationService {
     }
   }
 
-  async createSession(userId: string): Promise<AIConversationSession> {
+  async createSession(sessionKey: string): Promise<AIConversationSession> {
     const now = Date.now();
     const session: AIConversationSession = {
-      userId,
+      userId: sessionKey,
       messages: [],
       lastActivity: now,
       createdAt: now,
       expiresAt: now + AIConversationService.SESSION_TIMEOUT,
     };
 
-    this.sessions.set(userId, session);
-
-    if (await this.ensureInitialized()) {
-      try {
-        await this.conversationCollection!.replaceOne(
-          { userId },
-          { ...session, expiresAt: new Date(session.expiresAt) },
-          { upsert: true }
-        );
-      } catch (error) {
-        log.error('Error saving AI conversation session to DB:', error);
-      }
-    }
-
+    this.sessions.set(sessionKey, session);
+    await this.persistSession(session);
     return session;
   }
 
-  async getSession(userId: string): Promise<AIConversationSession | null> {
-    const session = this.sessions.get(userId);
+  async getSession(sessionKey: string): Promise<AIConversationSession | null> {
+    const session = this.sessions.get(sessionKey);
     if (!session) return null;
 
     const now = Date.now();
     if (session.expiresAt < now) {
-      // Session expired, remove it
-      await this.endSession(userId);
+      await this.endSession(sessionKey);
       return null;
     }
 
     return session;
   }
 
-  async addMessage(userId: string, role: AIMessage['role'], content: string, tool_call_id?: string): Promise<void> {
-    let session = await this.getSession(userId);
+  async addMessage(
+    sessionKey: string,
+    role: AIMessage["role"],
+    content: string,
+    tool_call_id?: string,
+  ): Promise<void> {
+    let session = await this.getSession(sessionKey);
     if (!session) {
-      session = await this.createSession(userId);
+      session = await this.createSession(sessionKey);
     }
 
     const now = Date.now();
@@ -111,64 +129,77 @@ export class AIConversationService {
     session.lastActivity = now;
     session.expiresAt = now + AIConversationService.SESSION_TIMEOUT;
 
-    if (await this.ensureInitialized()) {
-      try {
-        await this.conversationCollection!.replaceOne(
-          { userId },
-          { ...session, expiresAt: new Date(session.expiresAt) },
-          { upsert: true }
-        );
-      } catch (error) {
-        log.error('Error updating AI conversation session in DB:', error);
-      }
+    await this.persistSession(session);
+
+    if (
+      role === "assistant" &&
+      session.messages.length > AIConversationService.SUMMARIZE_TRIGGER_MESSAGES
+    ) {
+      void this.summarizeOlderMessages(sessionKey);
     }
   }
 
-  async endSession(userId: string): Promise<boolean> {
-    const hadSession = this.sessions.has(userId);
-    this.sessions.delete(userId);
+  async endSession(sessionKey: string): Promise<boolean> {
+    const hadSession = this.sessions.has(sessionKey);
+    this.sessions.delete(sessionKey);
+    this.summarizingKeys.delete(sessionKey);
 
     if (await this.ensureInitialized()) {
       try {
-        await this.conversationCollection!.deleteOne({ userId });
+        await this.conversationCollection!.deleteOne({ userId: sessionKey });
       } catch (error) {
-        log.error('Error deleting AI conversation session from DB:', error);
+        log.error("Error deleting AI conversation session from DB:", error);
       }
     }
 
     return hadSession;
   }
 
-  async getConversationHistory(userId: string): Promise<AIMessage[]> {
-    const session = await this.getSession(userId);
+  async getConversationHistory(sessionKey: string): Promise<AIMessage[]> {
+    const session = await this.getSession(sessionKey);
     return session ? session.messages : [];
   }
 
-  hasActiveSession(userId: string): boolean {
-    const session = this.sessions.get(userId);
-    if (!session) return false;
-
-    const now = Date.now();
-    return session.expiresAt > now;
+  async getConversationContext(sessionKey: string): Promise<{
+    messages: AIMessage[];
+    summary?: string;
+  }> {
+    const session = await this.getSession(sessionKey);
+    if (!session) return { messages: [] };
+    return {
+      messages: [...session.messages],
+      summary: session.summary,
+    };
   }
 
-  getSessionInfo(userId: string): {
+  hasActiveSession(sessionKey: string): boolean {
+    const session = this.sessions.get(sessionKey);
+    if (!session) return false;
+    return session.expiresAt > Date.now();
+  }
+
+  getSessionInfo(sessionKey: string): {
     hasSession: boolean;
     messageCount: number;
     timeRemaining: number;
+    hasSummary: boolean;
   } {
-    const session = this.sessions.get(userId);
+    const session = this.sessions.get(sessionKey);
     if (!session) {
-      return { hasSession: false, messageCount: 0, timeRemaining: 0 };
+      return {
+        hasSession: false,
+        messageCount: 0,
+        timeRemaining: 0,
+        hasSummary: false,
+      };
     }
 
-    const now = Date.now();
-    const timeRemaining = Math.max(0, session.expiresAt - now);
-
+    const timeRemaining = Math.max(0, session.expiresAt - Date.now());
     return {
       hasSession: timeRemaining > 0,
       messageCount: session.messages.length,
       timeRemaining,
+      hasSummary: Boolean(session.summary),
     };
   }
 
@@ -179,21 +210,103 @@ export class AIConversationService {
     }
   }
 
+  private async summarizeOlderMessages(sessionKey: string): Promise<void> {
+    if (this.summarizingKeys.has(sessionKey)) return;
+
+    const session = this.sessions.get(sessionKey);
+    if (
+      !session ||
+      session.messages.length <= AIConversationService.SUMMARIZE_TRIGGER_MESSAGES
+    ) {
+      return;
+    }
+
+    const cutCount =
+      session.messages.length - AIConversationService.KEEP_RECENT_MESSAGES;
+    if (cutCount <= 0) return;
+
+    const olderMessages = session.messages.slice(0, cutCount);
+    const previousSummary = session.summary;
+    this.summarizingKeys.add(sessionKey);
+
+    try {
+      const route = AIProviderRouterService.getInstance().getRoutedModel();
+      const transcript = olderMessages
+        .filter((m) => m.role !== "tool" && m.content.trim())
+        .map(
+          (m) =>
+            `${m.role === "user" ? "User" : "Assistant"}: ${m.content.slice(0, 600)}`,
+        )
+        .join("\n");
+
+      if (!transcript) return;
+
+      const promptParts: string[] = [];
+      if (previousSummary) {
+        promptParts.push(`Ringkasan sebelumnya:\n${previousSummary}`);
+      }
+      promptParts.push(`Percakapan tambahan yang perlu diringkas:\n${transcript}`);
+
+      const result = await generateText({
+        model: route.model,
+        instructions:
+          "Ringkas riwayat percakapan ini secara padat dalam Bahasa Indonesia (maksimal 6 poin singkat). " +
+          "Pertahankan topik utama, keputusan penting, preferensi/fakta user, dan tugas yang belum selesai. " +
+          "Buang basa-basi dan detail yang sudah tidak relevan.",
+        prompt: promptParts.join("\n\n"),
+        temperature: 0.2,
+        maxOutputTokens: 320,
+        abortSignal: AbortSignal.timeout(20_000),
+      });
+
+      const summary = result.text?.trim();
+      const currentSession = this.sessions.get(sessionKey);
+      if (!summary || !currentSession) return;
+
+      // Drop only the exact prefix we summarized, keeping any new messages added while summarizing.
+      currentSession.summary = summary;
+      currentSession.messages = currentSession.messages.slice(cutCount);
+      await this.persistSession(currentSession);
+      log.info(
+        `Auto-summarized ${cutCount} older AI messages for session ${sessionKey}`,
+      );
+    } catch (error) {
+      log.debug(
+        `Background AI conversation summarization skipped for ${sessionKey}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      this.summarizingKeys.delete(sessionKey);
+    }
+  }
+
+  private async persistSession(session: AIConversationSession): Promise<void> {
+    if (!(await this.ensureInitialized())) return;
+    try {
+      await this.conversationCollection!.replaceOne(
+        { userId: session.userId },
+        { ...session, expiresAt: new Date(session.expiresAt) },
+        { upsert: true },
+      );
+    } catch (error) {
+      log.error("Error saving AI conversation session to DB:", error);
+    }
+  }
+
   private async initialize(): Promise<void> {
     try {
       await getMongoClient();
       const coll = this.conversationCollection;
       if (coll) {
-        // Create index for automatic expiration
         await coll.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       }
 
       await this.loadSessionsFromDB();
       this.startCleanupInterval();
       this.initialized = true;
-      log.info('AIConversationService initialized with MongoDB');
+      log.info("AIConversationService initialized with MongoDB");
     } catch (error) {
-      log.error('Failed to initialize MongoDB for AI conversations:', error);
+      log.error("Failed to initialize MongoDB for AI conversations:", error);
       this.initialized = true;
     }
   }
@@ -214,31 +327,38 @@ export class AIConversationService {
 
     try {
       const now = Date.now();
-      const activeSessions = await this.conversationCollection.find({ expiresAt: { $gt: new Date(now) } }).toArray();
+      const activeSessions = await this.conversationCollection
+        .find({ expiresAt: { $gt: new Date(now) } })
+        .toArray();
 
       for (const session of activeSessions) {
+        const expiresAt = toEpochMs(session.expiresAt);
+        if (expiresAt <= now) continue;
+
         this.sessions.set(session.userId, {
           userId: session.userId,
-          messages: session.messages,
-          lastActivity: session.lastActivity,
-          createdAt: session.createdAt,
-          expiresAt: session.expiresAt,
+          messages: Array.isArray(session.messages) ? session.messages : [],
+          summary: typeof session.summary === "string" ? session.summary : undefined,
+          lastActivity: toEpochMs(session.lastActivity) || now,
+          createdAt: toEpochMs(session.createdAt) || now,
+          expiresAt,
         });
       }
 
-      log.info(`Loaded ${activeSessions.length} active AI conversation sessions`);
+      log.info(
+        `Loaded ${activeSessions.length} active AI conversation sessions`,
+      );
     } catch (error) {
-      log.error('Error loading AI conversation sessions from DB:', error);
+      log.error("Error loading AI conversation sessions from DB:", error);
     }
   }
 
   private startCleanupInterval(): void {
-    // Clean up expired sessions every 5 minutes
     this.cleanupInterval = setInterval(
       () => {
         this.cleanupExpiredSessions();
       },
-      5 * 60 * 1000
+      5 * 60 * 1000,
     );
   }
 
@@ -246,18 +366,20 @@ export class AIConversationService {
     const now = Date.now();
     const expiredSessions: string[] = [];
 
-    for (const [userId, session] of this.sessions.entries()) {
+    for (const [sessionKey, session] of this.sessions.entries()) {
       if (session.expiresAt < now) {
-        expiredSessions.push(userId);
+        expiredSessions.push(sessionKey);
       }
     }
 
-    for (const userId of expiredSessions) {
-      this.sessions.delete(userId);
+    for (const sessionKey of expiredSessions) {
+      this.sessions.delete(sessionKey);
     }
 
     if (expiredSessions.length > 0) {
-      log.info(`Cleaned up ${expiredSessions.length} expired AI conversation sessions`);
+      log.info(
+        `Cleaned up ${expiredSessions.length} expired AI conversation sessions`,
+      );
     }
   }
 }

@@ -28,7 +28,7 @@ export class RpgNarratorService {
           name: "rpg_intent",
           description: "Parse a free-text RPG action into an engine intent.",
         }),
-        system:
+        instructions:
           "Kamu parser aksi game teks berbahasa Indonesia. Ubah aksi bebas pemain menjadi satu intent. " +
           "Aturan: " +
           "1) Pilih action yang paling sesuai. " +
@@ -66,7 +66,7 @@ export class RpgNarratorService {
           description:
             "Narration for one resolved RPG turn: prose plus optional headline and NPC line.",
         }),
-        system:
+        instructions:
           "Kamu narator game teks fantasi rakyat Indonesia. Tulis narasi singkat untuk satu giliran yang HASILNYA SUDAH DITENTUKAN. " +
           "Aturan: " +
           "1) 60–110 kata, orang kedua, bahasa Indonesia, suasana mistis dan tenang. " +
@@ -103,7 +103,7 @@ export class RpgNarratorService {
           name: "rpg_journal",
           description: "Compressed durable facts for the RPG journal.",
         }),
-        system:
+        instructions:
           "Kamu perangkum jurnal game teks. Padatkan catatan menjadi maksimal 6 fakta tahan lama. " +
           "Aturan: " +
           "1) Bahasa Indonesia, satu kalimat pendek per fakta. " +
