@@ -4,7 +4,10 @@ import {
   readdirSync,
   unlinkSync,
   existsSync,
+  promises as fsPromises,
 } from "fs";
+import { tmpdir } from "os";
+import { randomUUID } from "crypto";
 import { join, resolve } from "path";
 import { exec } from "child_process";
 import { promises as dns } from "dns";
@@ -28,10 +31,16 @@ import {
   proto,
   type AnyMessageContent,
   type MiscMessageGenerationOptions,
+  type WAMediaUpload,
   type WAMessage,
 } from "baileys";
 import { CommandInfo } from "../../app/handlers/CommandInterface.js";
 import type { CapturedCommandMessage } from "./commandCapture.js";
+import {
+  prepareWhatsAppAudio,
+  WHATSAPP_AUDIO_MIMETYPE,
+} from "./ffmpeg.js";
+import { buildMediaMessageContent } from "./mediaHelper.js";
 
 // Restrict filesystem access to the current directory for safety
 const ROOT_DIR = process.cwd() + "/workspaces/";
@@ -56,13 +65,18 @@ interface ChatActionContext {
   msg: proto.IWebMessageInfo;
 }
 
-interface SendMediaParams {
-  mediaType: "image" | "video" | "audio" | "document";
+export interface SendMediaParams {
+  mediaType: "image" | "video" | "audio" | "document" | "sticker";
   url?: string;
   dataUrl?: string;
   caption?: string;
   fileName?: string;
   mimetype?: string;
+  gifPlayback?: boolean;
+  ptv?: boolean;
+  ptt?: boolean;
+  viewOnce?: boolean;
+  isAnimated?: boolean;
   reply?: boolean;
 }
 
@@ -941,9 +955,129 @@ function parseDataUrl(dataUrl: string): { buffer: Buffer; mimetype: string } {
   };
 }
 
+function isOggOpusMimetype(mimetype?: string): boolean {
+  if (!mimetype) return false;
+  const normalized = mimetype.toLowerCase();
+  return normalized.includes("audio/ogg") || normalized.includes("opus");
+}
+
+function inferDefaultMimetype(
+  mediaType: SendMediaParams["mediaType"],
+  url?: URL,
+): string {
+  const pathname = url?.pathname.toLowerCase() || "";
+  if (pathname.endsWith(".jpg") || pathname.endsWith(".jpeg")) return "image/jpeg";
+  if (pathname.endsWith(".png")) return "image/png";
+  if (pathname.endsWith(".webp")) return "image/webp";
+  if (pathname.endsWith(".mp4")) return "video/mp4";
+  if (pathname.endsWith(".ogg") || pathname.endsWith(".opus")) return WHATSAPP_AUDIO_MIMETYPE;
+  if (pathname.endsWith(".mp3")) return "audio/mpeg";
+  if (pathname.endsWith(".wav")) return "audio/wav";
+  if (pathname.endsWith(".m4a")) return "audio/mp4";
+  if (pathname.endsWith(".pdf")) return "application/pdf";
+  if (pathname.endsWith(".txt")) return "text/plain";
+  if (pathname.endsWith(".zip")) return "application/zip";
+
+  switch (mediaType) {
+    case "image":
+      return "image/jpeg";
+    case "video":
+      return "video/mp4";
+    case "audio":
+      return WHATSAPP_AUDIO_MIMETYPE;
+    case "sticker":
+      return "image/webp";
+    case "document":
+      return "application/octet-stream";
+  }
+}
+
+async function probeRemoteMediaHead(
+  sourceUrl: URL,
+): Promise<{ contentType?: string; contentLength?: number }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(sourceUrl.toString(), {
+      method: "HEAD",
+      signal: controller.signal,
+    });
+    if (!response.ok) return {};
+    const contentType = response.headers
+      .get("content-type")
+      ?.split(";")[0]
+      ?.trim();
+    const rawLength = response.headers.get("content-length");
+    const parsedLength = rawLength ? Number(rawLength) : undefined;
+    return {
+      contentType: contentType || undefined,
+      contentLength:
+        parsedLength !== undefined && Number.isFinite(parsedLength)
+          ? parsedLength
+          : undefined,
+    };
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function downloadAudioToWhatsAppOgg(
+  sourceUrl: URL,
+): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  const tempInputPath = join(tmpdir(), `ai_audio_${randomUUID()}.media`);
+  let prepared:
+    | { filePath: string; size: number; cleanup: () => Promise<void> }
+    | undefined;
+
+  try {
+    const response = await fetch(sourceUrl.toString(), {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Gagal mengambil media: HTTP ${response.status}`);
+    }
+    const contentLength = response.headers.get("content-length");
+    if (contentLength && Number(contentLength) > MAX_AI_MEDIA_BYTES) {
+      throw new Error("Media terlalu besar untuk dikirim lewat tool AI.");
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > MAX_AI_MEDIA_BYTES) {
+      throw new Error("Media terlalu besar untuk dikirim lewat tool AI.");
+    }
+
+    await fsPromises.writeFile(tempInputPath, buffer);
+    prepared = await prepareWhatsAppAudio(tempInputPath);
+    if (prepared) {
+      await fsPromises.unlink(tempInputPath).catch(() => {});
+      return { filePath: prepared.filePath, cleanup: prepared.cleanup };
+    }
+    return {
+      filePath: tempInputPath,
+      cleanup: () => fsPromises.unlink(tempInputPath).catch(() => {}),
+    };
+  } catch (error) {
+    await Promise.allSettled([
+      fsPromises.unlink(tempInputPath).catch(() => {}),
+      prepared?.cleanup().catch(() => {}),
+    ]);
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function resolveMediaSource(
   params: SendMediaParams,
-): Promise<{ buffer: Buffer; mimetype: string }> {
+): Promise<{
+  media: WAMediaUpload;
+  mimetype: string;
+  cleanup?: () => Promise<void>;
+}> {
   if (params.dataUrl) {
     const parsed = parseDataUrl(params.dataUrl);
 
@@ -951,7 +1085,42 @@ async function resolveMediaSource(
       throw new Error("Media terlalu besar untuk dikirim lewat tool AI.");
     }
 
-    return parsed;
+    const effectiveMime = params.mimetype || parsed.mimetype;
+    if (params.mediaType === "audio" && !isOggOpusMimetype(effectiveMime)) {
+      const tempInputPath = join(tmpdir(), `ai_audio_data_${randomUUID()}.media`);
+      let prepared:
+        | { filePath: string; size: number; cleanup: () => Promise<void> }
+        | undefined;
+      try {
+        await fsPromises.writeFile(tempInputPath, parsed.buffer);
+        prepared = await prepareWhatsAppAudio(tempInputPath);
+        if (prepared) {
+          await fsPromises.unlink(tempInputPath).catch(() => {});
+          return {
+            media: { url: prepared.filePath },
+            mimetype: WHATSAPP_AUDIO_MIMETYPE,
+            cleanup: prepared.cleanup,
+          };
+        }
+        return {
+          media: { url: tempInputPath },
+          mimetype: WHATSAPP_AUDIO_MIMETYPE,
+          cleanup: () => fsPromises.unlink(tempInputPath).catch(() => {}),
+        };
+      } catch (error) {
+        await Promise.allSettled([
+          fsPromises.unlink(tempInputPath).catch(() => {}),
+          prepared?.cleanup().catch(() => {}),
+        ]);
+        throw error;
+      }
+    }
+
+    return {
+      media: parsed.buffer,
+      mimetype:
+        params.mediaType === "audio" ? WHATSAPP_AUDIO_MIMETYPE : effectiveMime,
+    };
   }
 
   if (!params.url) {
@@ -963,91 +1132,104 @@ async function resolveMediaSource(
     throw new Error("Hanya URL http/https yang diizinkan untuk media.");
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-
-  try {
-    const response = await fetch(sourceUrl.toString(), {
-      method: "GET",
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      throw new Error(`Gagal mengambil media: HTTP ${response.status}`);
-    }
-
-    const contentLength = response.headers.get("content-length");
-    if (contentLength && Number(contentLength) > MAX_AI_MEDIA_BYTES) {
-      throw new Error("Media terlalu besar untuk dikirim lewat tool AI.");
-    }
-
-    const mimetype =
-      params.mimetype ||
-      response.headers.get("content-type")?.split(";")[0]?.trim() ||
-      "application/octet-stream";
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > MAX_AI_MEDIA_BYTES) {
-      throw new Error("Media terlalu besar untuk dikirim lewat tool AI.");
-    }
-
-    return { buffer, mimetype };
-  } finally {
-    clearTimeout(timeout);
+  const head = await probeRemoteMediaHead(sourceUrl);
+  if (head.contentLength && head.contentLength > MAX_AI_MEDIA_BYTES) {
+    throw new Error("Media terlalu besar untuk dikirim lewat tool AI.");
   }
+
+  const mimetype =
+    params.mimetype ||
+    head.contentType ||
+    inferDefaultMimetype(params.mediaType, sourceUrl);
+
+  // Per Baileys docs: non-OGG/Opus audio should be converted with ffmpeg
+  // (`-c:a libopus -ac 1 -avoid_negative_ts make_zero`) before sending.
+  if (params.mediaType === "audio" && !isOggOpusMimetype(mimetype)) {
+    const converted = await downloadAudioToWhatsAppOgg(sourceUrl);
+    return {
+      media: { url: converted.filePath },
+      mimetype: WHATSAPP_AUDIO_MIMETYPE,
+      cleanup: converted.cleanup,
+    };
+  }
+
+  // Pass `{ url }` directly so Baileys streams & encrypts without buffering in RAM
+  return {
+    media: { url: sourceUrl.toString() },
+    mimetype:
+      params.mediaType === "audio" ? WHATSAPP_AUDIO_MIMETYPE : mimetype,
+  };
 }
 
 export async function send_chat_media(
   params: SendMediaParams,
   context: ChatActionContext,
 ): Promise<string> {
-  const { buffer, mimetype } = await resolveMediaSource(params);
+  const { media, mimetype, cleanup } = await resolveMediaSource(params);
   const cleanFileName = params.fileName?.trim();
   const resolvedFileName =
     cleanFileName || `attachment.${inferFileExtension(mimetype)}`;
   const caption = params.caption?.trim();
-  let payload: AnyMessageContent;
 
+  let payload: AnyMessageContent;
   switch (params.mediaType) {
     case "image":
-      payload = {
-        image: buffer,
+      payload = buildMediaMessageContent({
+        type: "image",
+        media,
         mimetype,
-        fileName: resolvedFileName,
-        ...(caption ? { caption } : {}),
-      };
+        caption,
+        viewOnce: params.viewOnce,
+      });
       break;
     case "video":
-      payload = {
-        video: buffer,
+      payload = buildMediaMessageContent({
+        type: "video",
+        media,
         mimetype,
-        fileName: resolvedFileName,
-        ...(caption ? { caption } : {}),
-      };
+        caption,
+        gifPlayback: params.gifPlayback,
+        ptv: params.ptv,
+        viewOnce: params.viewOnce,
+      });
       break;
     case "audio":
-      payload = {
-        audio: buffer,
+      payload = buildMediaMessageContent({
+        type: "audio",
+        media,
         mimetype,
-        fileName: resolvedFileName,
-        ...(caption ? { caption } : {}),
-      };
+        ptt: params.ptt,
+        viewOnce: params.viewOnce,
+      });
       break;
     case "document":
-      payload = {
-        document: buffer,
+      payload = buildMediaMessageContent({
+        type: "document",
+        media,
         mimetype,
         fileName: resolvedFileName,
-        ...(caption ? { caption } : {}),
-      };
+        caption,
+      });
+      break;
+    case "sticker":
+      payload = buildMediaMessageContent({
+        type: "sticker",
+        media,
+        isAnimated: params.isAnimated,
+      });
       break;
   }
 
   const quoted: MiscMessageGenerationOptions | undefined = params.reply
     ? { quoted: context.msg as WAMessage }
     : undefined;
-  const sent = await context.sock.sendMessage(context.jid, payload, quoted);
-  trackAIMessageId(sent?.key?.id);
+
+  try {
+    const sent = await context.sock.sendMessage(context.jid, payload, quoted);
+    trackAIMessageId(sent?.key?.id);
+  } finally {
+    await cleanup?.();
+  }
 
   return `Media ${params.mediaType} berhasil dikirim.`;
 }

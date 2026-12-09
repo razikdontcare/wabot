@@ -9,8 +9,12 @@ import {
   DownloadProgress,
 } from "../../shared/utils/ytdlp.js";
 import extractUrlsFromText from "../../shared/utils/extractUrlsFromText.js";
-import { createReadStream } from "fs";
-import { prepareWhatsAppVideo } from "../../shared/utils/ffmpeg.js";
+import {
+  prepareWhatsAppAudio,
+  prepareWhatsAppVideo,
+  WHATSAPP_AUDIO_MIMETYPE,
+} from "../../shared/utils/ffmpeg.js";
+import { buildMediaMessageContent } from "../../shared/utils/mediaHelper.js";
 import {
   registerPublicDownload,
   removePublicDownload,
@@ -303,6 +307,25 @@ export class DownloaderCommand extends CommandInterface {
           downloadResult = { ...downloadResult, ...prepared };
           fileSize = prepared.size;
         }
+      } else if (downloadMode === "audio" && !sendAsDocument && fileSize <= this.MAX_MEDIA_SIZE_MB * 1024 ** 2) {
+        let prepared;
+        try {
+          prepared = await prepareWhatsAppAudio(downloadResult.filePath);
+        } catch (error) {
+          await downloadResult.cleanup();
+          log.error("Failed to prepare WhatsApp audio:", error);
+          this.queueManager.failDownload(downloadId, "Failed to prepare WhatsApp audio");
+          await sock.sendMessage(jid, {
+            text: "❌ Audio tidak dapat disiapkan untuk WhatsApp.",
+            ...(progressMessageKey ? { edit: progressMessageKey } : {}),
+          });
+          return;
+        }
+        if (prepared) {
+          await downloadResult.cleanup();
+          downloadResult = { ...downloadResult, ...prepared };
+          fileSize = prepared.size;
+        }
       }
 
       const fileSizeMB = fileSize / (1024 * 1024);
@@ -352,24 +375,24 @@ export class DownloaderCommand extends CommandInterface {
         }
       }
 
-      const mediaStream = createReadStream(downloadResult.filePath);
-      const mediaSource: WAMediaUpload = { stream: mediaStream };
+      const mediaSource: WAMediaUpload = { url: downloadResult.filePath };
 
       try {
         if (downloadMode === "audio") {
           if (sendAsDocument) {
-            const message: AnyMessageContent = {
-              document: mediaSource,
-              mimetype: "audio/mp3",
+            const message = buildMediaMessageContent({
+              type: "document",
+              media: mediaSource,
+              mimetype: "audio/mpeg",
               fileName,
-            };
+            });
             await this.sendWithTimeout(sock, jid, message);
           } else {
-            const message: AnyMessageContent = {
-              audio: mediaSource,
-              mimetype: "audio/mp4",
-              fileName,
-            };
+            const message = buildMediaMessageContent({
+              type: "audio",
+              media: mediaSource,
+              mimetype: WHATSAPP_AUDIO_MIMETYPE,
+            });
             await this.sendWithTimeout(sock, jid, message);
           }
         } else {
@@ -380,18 +403,19 @@ export class DownloaderCommand extends CommandInterface {
           }
 
           if (sendAsDocument) {
-            const message: AnyMessageContent = {
-              document: mediaSource,
+            const message = buildMediaMessageContent({
+              type: "document",
+              media: mediaSource,
               mimetype: "video/mp4",
               fileName,
-            };
+            });
             await this.sendWithTimeout(sock, jid, message);
           } else {
-            const message: AnyMessageContent = {
-              video: mediaSource,
+            const message = buildMediaMessageContent({
+              type: "video",
+              media: mediaSource,
               mimetype: "video/mp4",
-              fileName,
-            };
+            });
             await this.sendWithTimeout(sock, jid, message);
           }
         }
@@ -414,7 +438,6 @@ export class DownloaderCommand extends CommandInterface {
           }
         }
       } finally {
-        mediaStream.destroy();
         await downloadResult.cleanup();
       }
 

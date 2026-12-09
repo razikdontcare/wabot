@@ -1,7 +1,16 @@
-import { downloadMediaMessage, proto, WAMessage } from "baileys";
+import {
+  AnyMessageContent,
+  downloadMediaMessage,
+  proto,
+  WAMediaUpload,
+  WAMessage,
+} from "baileys";
 import { log } from "../../infrastructure/config/config.js";
 import { isAdminConsideringAlt } from "./userRoles.js";
 import { WebSocketInfo } from "../types/types.js";
+import { WHATSAPP_AUDIO_MIMETYPE } from "./ffmpeg.js";
+
+export { WHATSAPP_AUDIO_MIMETYPE };
 
 export const DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MB
 
@@ -277,5 +286,106 @@ export async function isGroupAdminOrBotAdmin(
   } catch (error) {
     log.warn("Failed to inspect groupMetadata for admin check:", error);
     return false;
+  }
+}
+
+export type MediaMessageInput =
+  | {
+      type: "image";
+      media: WAMediaUpload;
+      caption?: string;
+      mimetype?: string;
+      viewOnce?: boolean;
+      mentions?: string[];
+      contextInfo?: proto.IContextInfo;
+    }
+  | {
+      type: "video";
+      media: WAMediaUpload;
+      caption?: string;
+      mimetype?: string;
+      gifPlayback?: boolean;
+      ptv?: boolean;
+      viewOnce?: boolean;
+      mentions?: string[];
+      contextInfo?: proto.IContextInfo;
+    }
+  | {
+      type: "audio";
+      media: WAMediaUpload;
+      mimetype?: string;
+      ptt?: boolean;
+      seconds?: number;
+      viewOnce?: boolean;
+    }
+  | {
+      type: "document";
+      media: WAMediaUpload;
+      mimetype: string;
+      fileName?: string;
+      caption?: string;
+      contextInfo?: proto.IContextInfo;
+    }
+  | {
+      type: "sticker";
+      media: WAMediaUpload;
+      isAnimated?: boolean;
+    };
+
+/**
+ * Builds a Baileys `AnyMessageContent` payload strictly following
+ * https://baileys.wiki/messaging/media-messages:
+ * - Only attaches valid properties per media type (e.g. `fileName` only on
+ *   `document`, `caption` never on `audio`/`sticker`).
+ * - Defaults audio `mimetype` to `audio/ogg; codecs=opus`.
+ * - Supports `gifPlayback`, `ptv`, `ptt`, `viewOnce`, and `isAnimated`.
+ */
+export function buildMediaMessageContent(
+  input: MediaMessageInput,
+): AnyMessageContent {
+  switch (input.type) {
+    case "image":
+      return {
+        image: input.media,
+        ...(input.caption ? { caption: input.caption } : {}),
+        ...(input.mimetype ? { mimetype: input.mimetype } : {}),
+        ...(input.viewOnce ? { viewOnce: true } : {}),
+        ...(input.mentions ? { mentions: input.mentions } : {}),
+        ...(input.contextInfo ? { contextInfo: input.contextInfo } : {}),
+      };
+    case "video":
+      return {
+        video: input.media,
+        ...(input.caption ? { caption: input.caption } : {}),
+        ...(input.mimetype ? { mimetype: input.mimetype } : {}),
+        ...(input.gifPlayback ? { gifPlayback: true } : {}),
+        ...(input.ptv ? { ptv: true } : {}),
+        ...(input.viewOnce ? { viewOnce: true } : {}),
+        ...(input.mentions ? { mentions: input.mentions } : {}),
+        ...(input.contextInfo ? { contextInfo: input.contextInfo } : {}),
+      };
+    case "audio":
+      return {
+        audio: input.media,
+        mimetype: input.mimetype || WHATSAPP_AUDIO_MIMETYPE,
+        ...(typeof input.ptt === "boolean" ? { ptt: input.ptt } : {}),
+        ...(typeof input.seconds === "number" ? { seconds: input.seconds } : {}),
+        ...(input.viewOnce ? { viewOnce: true } : {}),
+      };
+    case "document":
+      return {
+        document: input.media,
+        mimetype: input.mimetype,
+        ...(input.fileName ? { fileName: input.fileName } : {}),
+        ...(input.caption ? { caption: input.caption } : {}),
+        ...(input.contextInfo ? { contextInfo: input.contextInfo } : {}),
+      };
+    case "sticker":
+      return {
+        sticker: input.media,
+        ...(typeof input.isAnimated === "boolean"
+          ? { isAnimated: input.isAnimated }
+          : {}),
+      };
   }
 }

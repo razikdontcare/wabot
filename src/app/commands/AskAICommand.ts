@@ -697,15 +697,26 @@ You have identified a research-heavy request. Follow these steps for maximum acc
           }),
           send_media: createTool({
             description:
-              "Send media or a document to the current chat from a URL or data URL.",
+              "Send media or a document to the current chat from a URL or data URL. For GIFs, use mediaType 'video' with an .mp4 URL and gifPlayback: true. Supports ptv (video note), ptt (voice note), viewOnce (image/video/audio), and sticker.",
             inputSchema: z
               .object({
-                mediaType: z.enum(["image", "video", "audio", "document"]),
+                mediaType: z.enum([
+                  "image",
+                  "video",
+                  "audio",
+                  "document",
+                  "sticker",
+                ]),
                 url: z.string().url().optional(),
                 dataUrl: z.string().optional(),
                 caption: z.string().optional(),
                 fileName: z.string().optional(),
                 mimetype: z.string().optional(),
+                gifPlayback: z.boolean().optional(),
+                ptv: z.boolean().optional(),
+                ptt: z.boolean().optional(),
+                viewOnce: z.boolean().optional(),
+                isAnimated: z.boolean().optional(),
                 reply: z.boolean().optional().default(false),
               })
               .refine((value) => Boolean(value.url || value.dataUrl), {

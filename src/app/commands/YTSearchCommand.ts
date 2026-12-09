@@ -3,6 +3,12 @@ import {CommandInfo, CommandInterface} from '../handlers/CommandInterface.js';
 import {WebSocketInfo} from '../../shared/types/types.js';
 import {SessionService} from '../../domain/services/SessionService.js';
 import {BotConfig} from '../../infrastructure/config/config.js';
+import {
+    prepareWhatsAppAudio,
+    prepareWhatsAppVideo,
+    WHATSAPP_AUDIO_MIMETYPE,
+} from '../../shared/utils/ffmpeg.js';
+import {buildMediaMessageContent} from '../../shared/utils/mediaHelper.js';
 
 export class YTSearchCommand extends CommandInterface {
     static commandInfo: CommandInfo = {
@@ -68,77 +74,81 @@ export class YTSearchCommand extends CommandInterface {
                 // Track progress for ETA updates
                 let lastProgressUpdate = 0;
                 const progressUpdateInterval = 10000; // Update every 10 seconds
+                const onProgress = async (progress: {
+                    percent: number;
+                    downloadedBytes: number;
+                    totalBytes: number;
+                    speed: number;
+                    eta: number;
+                }) => {
+                    const now = Date.now();
+                    if (now - lastProgressUpdate > progressUpdateInterval) {
+                        lastProgressUpdate = now;
+                        const sizeMB = (progress.totalBytes / (1024 * 1024)).toFixed(1);
+                        const downloadedMB = (progress.downloadedBytes / (1024 * 1024)).toFixed(1);
+                        const speedMBps = (progress.speed / (1024 * 1024)).toFixed(2);
+                        const etaMinutes = Math.floor(progress.eta / 60);
+                        const etaSeconds = progress.eta % 60;
+                        const etaText = etaMinutes > 0 ? `${etaMinutes}m ${etaSeconds}s` : `${etaSeconds}s`;
 
-                // Use optimized download with all speed enhancements and progress tracking
-                const result = isAudio
-                    ? await ytdl.downloadToBuffer(video.url, {
-                        audioOnly: true,
-                        useAria2c: true,
-                        concurrentFragments: 5,
-                        onProgress: async (progress) => {
-                            const now = Date.now();
-                            if (now - lastProgressUpdate > progressUpdateInterval) {
-                                lastProgressUpdate = now;
-                                const sizeMB = (progress.totalBytes / (1024 * 1024)).toFixed(1);
-                                const downloadedMB = (progress.downloadedBytes / (1024 * 1024)).toFixed(1);
-                                const speedMBps = (progress.speed / (1024 * 1024)).toFixed(2);
-                                const etaMinutes = Math.floor(progress.eta / 60);
-                                const etaSeconds = progress.eta % 60;
-                                const etaText = etaMinutes > 0 ? `${etaMinutes}m ${etaSeconds}s` : `${etaSeconds}s`;
+                        try {
+                            await sock.sendMessage(jid, {
+                                text: `📥 ${progress.percent.toFixed(1)}% | ${downloadedMB}/${sizeMB}MB | ${speedMBps} MB/s | ETA: ${etaText}`,
+                            });
+                        } catch (_error) {
+                            // Ignore progress send errors
+                        }
+                    }
+                };
 
-                                try {
-                                    await sock.sendMessage(jid, {
-                                        text: `📥 ${progress.percent.toFixed(1)}% | ${downloadedMB}/${sizeMB}MB | ${speedMBps} MB/s | ETA: ${etaText}`,
-                                    });
-                                } catch (_error) {
-                                    // Ignore progress send errors
-                                }
-                            }
-                        },
-                    })
-                    : await ytdl.downloadToBuffer(video.url, {
-                        useAria2c: true,
-                        concurrentFragments: 5,
-                        onProgress: async (progress) => {
-                            const now = Date.now();
-                            if (now - lastProgressUpdate > progressUpdateInterval) {
-                                lastProgressUpdate = now;
-                                const sizeMB = (progress.totalBytes / (1024 * 1024)).toFixed(1);
-                                const downloadedMB = (progress.downloadedBytes / (1024 * 1024)).toFixed(1);
-                                const speedMBps = (progress.speed / (1024 * 1024)).toFixed(2);
-                                const etaMinutes = Math.floor(progress.eta / 60);
-                                const etaSeconds = progress.eta % 60;
-                                const etaText = etaMinutes > 0 ? `${etaMinutes}m ${etaSeconds}s` : `${etaSeconds}s`;
+                // Download directly to disk so Baileys streams via `{ url }` instead of buffering in RAM
+                let fileResult = await ytdl.downloadToFile(video.url, {
+                    audioOnly: isAudio,
+                    useAria2c: true,
+                    concurrentFragments: 5,
+                    onProgress,
+                });
 
-                                try {
-                                    await sock.sendMessage(jid, {
-                                        text: `📥 ${progress.percent.toFixed(1)}% | ${downloadedMB}/${sizeMB}MB | ${speedMBps} MB/s | ETA: ${etaText}`,
-                                    });
-                                } catch (_error) {
-                                    // Ignore progress send errors
-                                }
-                            }
-                        },
-                    });
-                const fileSizeMB = result.buffer.length / (1024 * 1024);
-                if (fileSizeMB > 100) {
-                    await sock.sendMessage(jid, {
-                        text: `❌ File terlalu besar (${fileSizeMB.toFixed(1)}MB). Maksimal 100MB.`,
-                    });
-                    return;
-                }
-                if (isAudio) {
-                    await sock.sendMessage(jid, {
-                        audio: result.buffer,
-                        mimetype: 'audio/mp4',
-                        fileName: result.filename,
-                    });
-                } else {
-                    await sock.sendMessage(jid, {
-                        video: result.buffer,
-                        mimetype: 'video/mp4',
-                        fileName: result.filename,
-                    });
+                try {
+                    const fileSizeMB = fileResult.size / (1024 * 1024);
+                    if (fileSizeMB > 100) {
+                        await sock.sendMessage(jid, {
+                            text: `❌ File terlalu besar (${fileSizeMB.toFixed(1)}MB). Maksimal 100MB.`,
+                        });
+                        return;
+                    }
+
+                    if (isAudio) {
+                        const prepared = await prepareWhatsAppAudio(fileResult.filePath);
+                        if (prepared) {
+                            await fileResult.cleanup();
+                            fileResult = {...fileResult, ...prepared};
+                        }
+                        await sock.sendMessage(
+                            jid,
+                            buildMediaMessageContent({
+                                type: 'audio',
+                                media: {url: fileResult.filePath},
+                                mimetype: WHATSAPP_AUDIO_MIMETYPE,
+                            }),
+                        );
+                    } else {
+                        const prepared = await prepareWhatsAppVideo(fileResult.filePath);
+                        if (prepared) {
+                            await fileResult.cleanup();
+                            fileResult = {...fileResult, ...prepared};
+                        }
+                        await sock.sendMessage(
+                            jid,
+                            buildMediaMessageContent({
+                                type: 'video',
+                                media: {url: fileResult.filePath},
+                                mimetype: 'video/mp4',
+                            }),
+                        );
+                    }
+                } finally {
+                    await fileResult.cleanup();
                 }
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
             } catch (error: any) {

@@ -7,6 +7,25 @@ import {promisify} from 'util';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Official Baileys MIME type for WhatsApp audio messages / voice notes.
+ * See: https://baileys.wiki/messaging/media-messages
+ */
+export const WHATSAPP_AUDIO_MIMETYPE = 'audio/ogg; codecs=opus';
+
+/**
+ * Official Baileys FFmpeg flags for cross-device compatible OGG/Opus audio.
+ * Equivalent to: ffmpeg -i input -c:a libopus -ac 1 -avoid_negative_ts make_zero output.ogg
+ */
+export const WHATSAPP_AUDIO_FFMPEG_FLAGS = [
+    '-c:a',
+    'libopus',
+    '-ac',
+    '1',
+    '-avoid_negative_ts',
+    'make_zero',
+] as const;
+
 interface ConversionOptions {
     /**
      * Timeout in milliseconds (default: 30000)
@@ -18,7 +37,7 @@ interface ConversionOptions {
     ffmpegPath?: string;
 }
 
-interface VideoProbe {
+interface MediaProbe {
     format: { format_name: string };
     streams: {
         codec_type: string;
@@ -26,6 +45,7 @@ interface VideoProbe {
         profile?: string;
         pix_fmt?: string;
         has_b_frames?: number;
+        channels?: number;
     }[];
 }
 
@@ -39,7 +59,7 @@ export async function prepareWhatsAppVideo(inputPath: string): Promise<{
         'format=format_name:stream=codec_type,codec_name,profile,pix_fmt,has_b_frames',
         '-of', 'json', inputPath,
     ], {timeout: 30_000});
-    const {format, streams} = JSON.parse(stdout) as VideoProbe;
+    const {format, streams} = JSON.parse(stdout) as MediaProbe;
     const videos = streams.filter(stream => stream.codec_type === 'video');
     const audio = streams.filter(stream => stream.codec_type === 'audio');
     const [video] = videos;
@@ -72,8 +92,67 @@ export async function prepareWhatsAppVideo(inputPath: string): Promise<{
 }
 
 /**
- * Converts MP3 buffer to OGG buffer using FFmpeg
- * Executes: ffmpeg -i input.mp3 -avoid_negative_ts make_zero -ac 1 output.ogg
+ * Ensures an audio file on disk is mono OGG/Opus per Baileys media-messages docs:
+ * `ffmpeg -i input -c:a libopus -ac 1 -avoid_negative_ts make_zero output.ogg`
+ * Returns `undefined` if `inputPath` is already a compatible mono OGG/Opus file.
+ */
+export async function prepareWhatsAppAudio(
+    inputPath: string,
+    options: ConversionOptions = {},
+): Promise<{
+    filePath: string;
+    size: number;
+    cleanup: () => Promise<void>;
+} | undefined> {
+    const {timeout = 120_000, ffmpegPath = 'ffmpeg'} = options;
+    const {stdout} = await execFileAsync('ffprobe', [
+        '-v', 'error', '-show_entries',
+        'format=format_name:stream=codec_type,codec_name,channels',
+        '-of', 'json', inputPath,
+    ], {timeout: 30_000});
+    const {format, streams} = JSON.parse(stdout) as MediaProbe;
+    const audioStreams = streams.filter(stream => stream.codec_type === 'audio');
+    const videoStreams = streams.filter(stream => stream.codec_type === 'video');
+    const [audio] = audioStreams;
+    if (!audio) throw new Error('Media file contains no audio stream');
+
+    const isOggContainer = format.format_name.split(',').includes('ogg');
+    if (
+        extname(inputPath).toLowerCase() === '.ogg' &&
+        isOggContainer &&
+        videoStreams.length === 0 &&
+        audioStreams.length === 1 &&
+        audio.codec_name === 'opus' &&
+        audio.channels === 1
+    ) {
+        return;
+    }
+
+    const filePath = join(tmpdir(), `whatsapp_audio_${randomUUID()}.ogg`);
+    const cleanup = () => fs.unlink(filePath).catch(() => {});
+    try {
+        await executeFFmpeg(
+            ffmpegPath,
+            [
+                '-v', 'error', '-nostdin', '-xerror', '-y',
+                '-i', inputPath,
+                '-vn',
+                ...WHATSAPP_AUDIO_FFMPEG_FLAGS,
+                filePath,
+            ],
+            timeout,
+        );
+        const {size} = await fs.stat(filePath);
+        return {filePath, size, cleanup};
+    } catch (error) {
+        await cleanup();
+        throw error;
+    }
+}
+
+/**
+ * Converts audio buffer to WhatsApp-compatible mono OGG/Opus buffer using FFmpeg:
+ * `ffmpeg -i input -vn -c:a libopus -ac 1 -avoid_negative_ts make_zero output.ogg`
  */
 export async function convertMp3ToOgg(inputBuffer: Uint8Array, options: ConversionOptions = {}): Promise<Uint8Array> {
     const {timeout = 30000, ffmpegPath = 'ffmpeg'} = options;
@@ -88,10 +167,10 @@ export async function convertMp3ToOgg(inputBuffer: Uint8Array, options: Conversi
         // Write input buffer to temporary file
         await fs.writeFile(inputPath, Buffer.from(inputBuffer));
 
-        // Execute FFmpeg command
+        // Execute FFmpeg command using official Baileys libopus/mono/timestamp flags
         await executeFFmpeg(
             ffmpegPath,
-            ['-i', inputPath, '-avoid_negative_ts', 'make_zero', '-ac', '1', outputPath],
+            ['-y', '-i', inputPath, '-vn', ...WHATSAPP_AUDIO_FFMPEG_FLAGS, outputPath],
             timeout
         );
 
@@ -107,8 +186,70 @@ export async function convertMp3ToOgg(inputBuffer: Uint8Array, options: Conversi
 }
 
 /**
- * Converts video buffer to audio buffer using FFmpeg
- * Executes: ffmpeg -i input.mp4 -vn -ar 44100 -ac 2 -b:a 192k output.mp3
+ * Converts a video file on disk to an audio file on disk using FFmpeg.
+ * For `ogg`, uses the official Baileys libopus/mono/avoid_negative_ts flags.
+ */
+export async function convertVideoFileToAudioFile(
+    inputPath: string,
+    options: ConversionOptions & {
+        format?: 'mp3' | 'ogg' | 'wav' | 'm4a';
+        bitrate?: string;
+    } = {},
+): Promise<{
+    filePath: string;
+    size: number;
+    cleanup: () => Promise<void>;
+}> {
+    const {
+        timeout = 60000,
+        ffmpegPath = 'ffmpeg',
+        format = 'mp3',
+        bitrate = '192k',
+    } = options;
+
+    const outputPath = join(tmpdir(), `ffmpeg_audio_output_${randomUUID()}.${format}`);
+    const cleanup = () => fs.unlink(outputPath).catch(() => {});
+
+    const args =
+        format === 'ogg'
+            ? [
+                '-y',
+                '-i',
+                inputPath,
+                '-vn',
+                ...WHATSAPP_AUDIO_FFMPEG_FLAGS,
+                '-b:a',
+                bitrate,
+                outputPath,
+            ]
+            : [
+                '-y',
+                '-i',
+                inputPath,
+                '-vn',
+                '-ar',
+                '44100',
+                '-ac',
+                '2',
+                '-b:a',
+                bitrate,
+                ...(format === 'm4a' ? ['-c:a', 'aac'] : format === 'mp3' ? ['-c:a', 'libmp3lame'] : []),
+                outputPath,
+            ];
+
+    try {
+        await executeFFmpeg(ffmpegPath, args, timeout);
+        const {size} = await fs.stat(outputPath);
+        return {filePath: outputPath, size, cleanup};
+    } catch (error) {
+        await cleanup();
+        throw error;
+    }
+}
+
+/**
+ * Converts video buffer to audio buffer using FFmpeg.
+ * For `ogg`, uses official Baileys flags: `-c:a libopus -ac 1 -avoid_negative_ts make_zero`.
  */
 export async function convertVideoToAudio(
     inputBuffer: Uint8Array,
@@ -123,56 +264,21 @@ export async function convertVideoToAudio(
         bitrate?: string;
     } = {}
 ): Promise<Uint8Array> {
-    const {
-        timeout = 60000, // Longer timeout for video processing
-        ffmpegPath = 'ffmpeg',
-        format = 'mp3',
-        bitrate = '192k',
-    } = options;
-
-    // Generate unique temporary file names
     const tempDir = tmpdir();
     const sessionId = randomUUID();
     const inputPath = join(tempDir, `ffmpeg_video_input_${sessionId}.mp4`);
-    const outputPath = join(tempDir, `ffmpeg_audio_output_${sessionId}.${format}`);
 
+    let converted: { filePath: string; size: number; cleanup: () => Promise<void> } | undefined;
     try {
-        // Write input buffer to temporary file
         await fs.writeFile(inputPath, Buffer.from(inputBuffer));
-
-        // Build FFmpeg arguments for audio extraction
-        const args = [
-            '-i',
-            inputPath,
-            '-vn', // No video
-            '-ar',
-            '44100', // Sample rate
-            '-ac',
-            '2', // Stereo
-            '-b:a',
-            bitrate, // Audio bitrate
-        ];
-
-        // Add format-specific options
-        if (format === 'ogg') {
-            args.push('-c:a', 'libopus');
-        } else if (format === 'm4a') {
-            args.push('-c:a', 'aac');
-        }
-
-        args.push(outputPath);
-
-        // Execute FFmpeg command
-        await executeFFmpeg(ffmpegPath, args, timeout);
-
-        // Read output buffer
-        const result = await fs.readFile(outputPath);
+        converted = await convertVideoFileToAudioFile(inputPath, options);
+        const result = await fs.readFile(converted.filePath);
         return new Uint8Array(result);
     } finally {
-        // Clean up temporary files
-        await Promise.allSettled([fs.unlink(inputPath).catch(() => {
-        }), fs.unlink(outputPath).catch(() => {
-        })]);
+        await Promise.allSettled([
+            fs.unlink(inputPath).catch(() => {}),
+            converted?.cleanup().catch(() => {}),
+        ]);
     }
 }
 
