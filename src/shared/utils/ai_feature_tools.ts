@@ -306,7 +306,7 @@ export function createNativeFeatureTools(
 
           send_diagram: createTool({
             description:
-              "Render a Mermaid, PlantUML, Graphviz, or D2 diagram to PNG and send it directly to the current WhatsApp chat.",
+              "Render a Mermaid, PlantUML, Graphviz, or D2 diagram to PNG (solid white background by default for readability; supports transparent background and sending as lossless PNG document) and send it directly to the current WhatsApp chat.",
             deferLoading: true,
             inputSchema: z.object({
               code: z.string().min(1).describe("Diagram source code"),
@@ -314,12 +314,40 @@ export function createNativeFeatureTools(
                 .enum(["mermaid", "plantuml", "graphviz", "d2"])
                 .optional()
                 .default("mermaid"),
+              transparent: z
+                .boolean()
+                .optional()
+                .default(false)
+                .describe("Set true to keep transparent background (recommended with asDocument=true)"),
+              asDocument: z
+                .boolean()
+                .optional()
+                .default(false)
+                .describe("Set true to send as an uncompressed PNG document file instead of a compressed WhatsApp photo"),
               caption: z.string().optional(),
             }),
-            execute: async ({ code, type, caption }) => {
+            execute: async ({ code, type, transparent, asDocument, caption }) => {
               try {
-                const png = await renderDiagramPng(code, type);
-                await sendImage(png, caption || `📐 Diagram (${type})`);
+                const png = await renderDiagramPng(code, type, { transparent });
+                const finalCaption =
+                  caption ||
+                  `📐 Diagram (${type}${transparent ? " • transparan" : ""})`;
+
+                if (asDocument) {
+                  const sent = await chatContext.sock.sendMessage(
+                    chatContext.jid,
+                    {
+                      document: png,
+                      mimetype: "image/png",
+                      fileName: `diagram-${type}.png`,
+                      caption: finalCaption,
+                    },
+                  );
+                  trackAIMessageId(sent?.key?.id);
+                  return `Diagram (${type}) berhasil dikirim sebagai dokumen PNG.`;
+                }
+
+                await sendImage(png, finalCaption);
                 return `Diagram (${type}) berhasil dirender dan dikirim ke chat.`;
               } catch (error) {
                 return `Gagal merender diagram: ${error instanceof Error ? error.message : String(error)}`;

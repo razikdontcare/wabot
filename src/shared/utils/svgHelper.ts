@@ -1,8 +1,9 @@
 import sharp from "sharp";
 
-export const SANS_FONT_STACK = "'DejaVu Sans', Arial, Helvetica, sans-serif";
+export const SANS_FONT_STACK =
+  "'DejaVu Sans', 'Noto Color Emoji', Arial, Helvetica, sans-serif";
 export const MONO_FONT_STACK =
-  "'DejaVu Sans Mono', 'Courier New', Courier, monospace";
+  "'DejaVu Sans Mono', 'Noto Color Emoji', 'Courier New', Courier, monospace";
 
 export function escapeXml(input: string): string {
   return input

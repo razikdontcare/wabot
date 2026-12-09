@@ -8,8 +8,16 @@ import {
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import extractUrlsFromText from "../../shared/utils/extractUrlsFromText.js";
+import { promises as fs } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { randomUUID } from "crypto";
 import { mimeType } from "mime-type/with-db";
-import { convertMp3ToOgg } from "../../shared/utils/ffmpeg.js";
+import {
+  prepareWhatsAppAudio,
+  WHATSAPP_AUDIO_MIMETYPE,
+} from "../../shared/utils/ffmpeg.js";
+import { buildMediaMessageContent } from "../../shared/utils/mediaHelper.js";
 import {
   createFetchClient,
   FetchResponse,
@@ -215,17 +223,30 @@ ${BotConfig.prefix}cobalt https://vt.tiktok.com/ZSrG9QPK7/`,
         for (const singleUrl of mediaResponse) {
           try {
             if (singleUrl.type === "photo") {
-              await sock.sendMessage(jid, {
-                image: { url: singleUrl.url },
-              });
+              await sock.sendMessage(
+                jid,
+                buildMediaMessageContent({
+                  type: "image",
+                  media: { url: singleUrl.url },
+                }),
+              );
             } else if (singleUrl.type === "video") {
-              await sock.sendMessage(jid, {
-                video: { url: singleUrl.url },
-              });
+              await sock.sendMessage(
+                jid,
+                buildMediaMessageContent({
+                  type: "video",
+                  media: { url: singleUrl.url },
+                }),
+              );
             } else if (singleUrl.type === "gif") {
-              await sock.sendMessage(jid, {
-                video: { url: singleUrl.url },
-              });
+              await sock.sendMessage(
+                jid,
+                buildMediaMessageContent({
+                  type: "video",
+                  media: { url: singleUrl.url },
+                  gifPlayback: true,
+                }),
+              );
             }
             successCount++;
             log.info("Media sent:", singleUrl.url);
@@ -250,18 +271,38 @@ ${BotConfig.prefix}cobalt https://vt.tiktok.com/ZSrG9QPK7/`,
 
         try {
           if (mediaType === "image") {
-            await sock.sendMessage(jid, {
-              image: { url: mediaResponse.url },
-            });
+            await sock.sendMessage(
+              jid,
+              buildMediaMessageContent({
+                type: "image",
+                media: { url: mediaResponse.url },
+              }),
+            );
           } else if (mediaType === "video") {
-            await sock.sendMessage(jid, {
-              video: { url: mediaResponse.url },
-            });
+            await sock.sendMessage(
+              jid,
+              buildMediaMessageContent({
+                type: "video",
+                media: { url: mediaResponse.url },
+              }),
+            );
           } else if (mediaType === "gif") {
-            await sock.sendMessage(jid, {
-              video: { url: mediaResponse.url },
-            });
+            await sock.sendMessage(
+              jid,
+              buildMediaMessageContent({
+                type: "video",
+                media: { url: mediaResponse.url },
+                gifPlayback: true,
+              }),
+            );
           } else if (mediaType === "audio") {
+            const tempInputPath = join(
+              tmpdir(),
+              `cobalt_audio_${randomUUID()}.media`,
+            );
+            let preparedAudio:
+              | { filePath: string; size: number; cleanup: () => Promise<void> }
+              | undefined;
             try {
               const controller = new AbortController();
               const timeoutId = setTimeout(() => controller.abort(), 30000);
@@ -276,6 +317,11 @@ ${BotConfig.prefix}cobalt https://vt.tiktok.com/ZSrG9QPK7/`,
                 throw new Error(`HTTP ${resp.status}`);
               }
 
+              const contentLength = resp.headers.get("content-length");
+              if (contentLength && Number(contentLength) > 50 * 1024 * 1024) {
+                throw new Error("Audio file too large");
+              }
+
               const arrayBuffer = await resp.arrayBuffer();
 
               // Check buffer size before processing (50MB limit)
@@ -283,25 +329,35 @@ ${BotConfig.prefix}cobalt https://vt.tiktok.com/ZSrG9QPK7/`,
                 throw new Error("Audio file too large");
               }
 
-              const audioBuffer = Buffer.from(arrayBuffer);
+              await fs.writeFile(tempInputPath, Buffer.from(arrayBuffer));
 
-              // Convert MP3 to OGG for PTT
-              const oggBuffer = Buffer.from(await convertMp3ToOgg(audioBuffer));
+              // Convert audio to WhatsApp-compatible mono OGG/Opus per Baileys docs
+              preparedAudio = await prepareWhatsAppAudio(tempInputPath);
+              const sendPath = preparedAudio?.filePath ?? tempInputPath;
+
+              await sock.sendMessage(
+                jid,
+                buildMediaMessageContent({
+                  type: "audio",
+                  media: { url: sendPath },
+                  mimetype: WHATSAPP_AUDIO_MIMETYPE,
+                  ptt: false,
+                }),
+              );
+
               await sock.sendMessage(jid, {
-                audio: oggBuffer,
-
-                mimetype: "audio/mp4",
-                ptt: false,
-              });
-
-              await sock.sendMessage(jid, {
-                text: `🎵 Audio udah sampe! Gw convert ke OGG biar WA-nya happy~\n\nKalo mau format asli ya langsung aja: ${mediaResponse.url}`,
+                text: `🎵 Audio udah sampe! Gw convert ke OGG Opus biar lancar di semua device~\n\nKalo mau format asli ya langsung aja: ${mediaResponse.url}`,
               });
             } catch (audioError) {
               log.error("Failed to process audio:", audioError);
               await sock.sendMessage(jid, {
                 text: `💔 Yah, audio-nya error pas diproses. Langsung download aja ya: ${mediaResponse.url}`,
               });
+            } finally {
+              await Promise.allSettled([
+                fs.unlink(tempInputPath).catch(() => {}),
+                preparedAudio?.cleanup().catch(() => {}),
+              ]);
             }
           } else {
             await sock.sendMessage(jid, {

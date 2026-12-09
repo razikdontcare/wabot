@@ -43,14 +43,15 @@ describe("DownloaderCommand", () => {
         };
 
         let uploadedCodecs: string[] | undefined;
+        let sentPayload: any;
         const sendSpy = spyOn(command as any, "sendWithTimeout").mockImplementation(
           async (_sock, _jid, message: any) => {
-            uploadedPath = message.video.stream.path;
+            sentPayload = message;
+            uploadedPath = message.video.url;
             uploadedCodecs = execFileSync("ffprobe", [
               "-v", "error", "-show_entries", "stream=codec_name",
               "-of", "csv=p=0", uploadedPath!,
             ], { encoding: "utf8" }).trim().split(/\r?\n/);
-            for await (const _chunk of message.video.stream) { /* Consume upload. */ }
             return true;
           },
         );
@@ -61,6 +62,8 @@ describe("DownloaderCommand", () => {
         );
 
         expect(sendSpy).toHaveBeenCalledTimes(1);
+        expect(sentPayload.mimetype).toBe("video/mp4");
+        expect(sentPayload.fileName).toBeUndefined();
         expect(uploadedCodecs).toEqual(["h264", "aac"]);
         if (encoder === "libx264") expect(uploadedPath).toBe(input);
         await expect(stat(input)).rejects.toMatchObject({ code: "ENOENT" });
@@ -72,6 +75,102 @@ describe("DownloaderCommand", () => {
       }
     });
   }
+
+  it.skipIf(!hasMediaTools)("should convert downloaded audio to mono OGG/Opus and send via { url }", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "downloader-audio-test-"));
+    const input = join(tempDir, "input.mp3");
+    let uploadedPath: string | undefined;
+    try {
+      execFileSync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+        "-ac", "2", "-c:a", "libmp3lame", input,
+      ]);
+      const metadata = { id: "audio-test", title: "Test Audio", duration: 1 };
+      (command as any).ytdl = {
+        getVideoInfo: mock(async () => metadata),
+        downloadToFile: mock(async () => ({
+          filePath: input,
+          filename: "test-audio.mp3",
+          size: (await stat(input)).size,
+          metadata,
+          cleanup: () => unlink(input),
+        })),
+      };
+
+      let sentPayload: any;
+      let probeInfo: { codec_name: string; channels: number } | undefined;
+      const sendSpy = spyOn(command as any, "sendWithTimeout").mockImplementation(
+        async (_sock, _jid, message: any) => {
+          sentPayload = message;
+          uploadedPath = message.audio.url;
+          const out = execFileSync("ffprobe", [
+            "-v", "error", "-show_entries", "stream=codec_name,channels",
+            "-of", "json", uploadedPath!,
+          ], { encoding: "utf8" });
+          probeInfo = JSON.parse(out).streams[0];
+          return true;
+        },
+      );
+
+      await command.handleCommand(
+        ["audio", "https://youtube.com/watch?v=audio-test"],
+        "jid@g.us", "user@s.whatsapp.net", mockSock, {} as any, {} as any,
+      );
+
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sentPayload.mimetype).toBe("audio/ogg; codecs=opus");
+      expect(sentPayload.fileName).toBeUndefined();
+      expect(probeInfo).toEqual({ codec_name: "opus", channels: 1 });
+      await expect(stat(input)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(uploadedPath!)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      if (uploadedPath && uploadedPath !== input) await rm(uploadedPath, { force: true });
+      await rm(input, { force: true });
+      await rmdir(tempDir);
+    }
+  });
+
+  it("should send document audio with standard audio/mpeg mimetype and fileName", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "downloader-doc-test-"));
+    const input = join(tempDir, "input.mp3");
+    try {
+      await writeFile(input, "fake-mp3-bytes");
+      const metadata = { id: "doc-test", title: "Doc Track", duration: 1 };
+      (command as any).ytdl = {
+        getVideoInfo: mock(async () => metadata),
+        downloadToFile: mock(async () => ({
+          filePath: input,
+          filename: "doc-track.mp3",
+          size: (await stat(input)).size,
+          metadata,
+          cleanup: () => unlink(input),
+        })),
+      };
+
+      let sentPayload: any;
+      const sendSpy = spyOn(command as any, "sendWithTimeout").mockImplementation(
+        async (_sock, _jid, message: any) => {
+          sentPayload = message;
+          return true;
+        },
+      );
+
+      await command.handleCommand(
+        ["audio", "--doc", "https://youtube.com/watch?v=doc-test"],
+        "jid@g.us", "user@s.whatsapp.net", mockSock, {} as any, {} as any,
+      );
+
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sentPayload).toEqual({
+        document: { url: input },
+        mimetype: "audio/mpeg",
+        fileName: "doc-track.mp3",
+      });
+    } finally {
+      await rm(input, { force: true });
+      await rmdir(tempDir);
+    }
+  });
 
   it.skipIf(!hasMediaTools)("should report when a download cannot be prepared as video", async () => {
     const tempDir = await mkdtemp(join(tmpdir(), "downloader-test-"));

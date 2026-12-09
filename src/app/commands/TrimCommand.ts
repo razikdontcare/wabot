@@ -9,9 +9,14 @@ import { BotConfig, log } from "../../infrastructure/config/config.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
+  buildMediaMessageContent,
   DEFAULT_MAX_MEDIA_BYTES,
   downloadMediaFromMessageOrQuote,
 } from "../../shared/utils/mediaHelper.js";
+import {
+  WHATSAPP_AUDIO_FFMPEG_FLAGS,
+  WHATSAPP_AUDIO_MIMETYPE,
+} from "../../shared/utils/ffmpeg.js";
 
 /**
  * Parses timestamps like "12", "1:30", "01:02:15", "12.5" into seconds.
@@ -48,20 +53,17 @@ export function formatSecondsClock(seconds: number): string {
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
-async function trimMediaBuffer(
+async function trimMediaToFile(
   inputBuffer: Buffer,
   kind: "video" | "audio",
   startSec: number,
   durationSec: number,
-  isPtt: boolean,
-): Promise<Buffer> {
+): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
   const workDir = join(tmpdir(), `trim-${randomUUID()}`);
   await fs.mkdir(workDir, { recursive: true });
   const inPath = join(workDir, "input.media");
-  const outPath = join(
-    workDir,
-    kind === "video" ? "out.mp4" : isPtt ? "out.ogg" : "out.mp3",
-  );
+  const outPath = join(workDir, kind === "video" ? "out.mp4" : "out.ogg");
+  const cleanup = () => fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
 
   try {
     await fs.writeFile(inPath, inputBuffer);
@@ -78,6 +80,8 @@ async function trimMediaBuffer(
             String(durationSec),
             "-c:v",
             "libx264",
+            "-pix_fmt",
+            "yuv420p",
             "-preset",
             "veryfast",
             "-crf",
@@ -99,9 +103,9 @@ async function trimMediaBuffer(
             "-t",
             String(durationSec),
             "-vn",
-            ...(isPtt
-              ? ["-c:a", "libopus", "-b:a", "64k"]
-              : ["-c:a", "libmp3lame", "-b:a", "128k"]),
+            ...WHATSAPP_AUDIO_FFMPEG_FLAGS,
+            "-b:a",
+            "64k",
             outPath,
           ];
 
@@ -121,9 +125,11 @@ async function trimMediaBuffer(
       });
     });
 
-    return await fs.readFile(outPath);
-  } finally {
-    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await fs.unlink(inPath).catch(() => {});
+    return { filePath: outPath, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
   }
 }
 
@@ -211,26 +217,37 @@ Reply audio -> ${BotConfig.prefix}trim 15 +30`,
         return;
       }
 
-      const trimmed = await trimMediaBuffer(
+      const trimmed = await trimMediaToFile(
         media.buffer,
         media.kind,
         startSec,
         durationSec,
-        Boolean(media.ptt),
       );
 
-      if (media.kind === "video") {
-        await sock.sendMessage(jid, {
-          video: trimmed,
-          mimetype: "video/mp4",
-          caption: `✂️ Dipotong (${formatSecondsClock(startSec)} → ${formatSecondsClock(endSec)})`,
-        });
-      } else {
-        await sock.sendMessage(jid, {
-          audio: trimmed,
-          mimetype: media.ptt ? "audio/ogg; codecs=opus" : "audio/mpeg",
-          ptt: Boolean(media.ptt),
-        });
+      try {
+        if (media.kind === "video") {
+          await sock.sendMessage(
+            jid,
+            buildMediaMessageContent({
+              type: "video",
+              media: { url: trimmed.filePath },
+              mimetype: "video/mp4",
+              caption: `✂️ Dipotong (${formatSecondsClock(startSec)} → ${formatSecondsClock(endSec)})`,
+            }),
+          );
+        } else {
+          await sock.sendMessage(
+            jid,
+            buildMediaMessageContent({
+              type: "audio",
+              media: { url: trimmed.filePath },
+              mimetype: WHATSAPP_AUDIO_MIMETYPE,
+              ptt: Boolean(media.ptt),
+            }),
+          );
+        }
+      } finally {
+        await trimmed.cleanup();
       }
     } catch (error) {
       log.error("Error in !trim command:", error);

@@ -30,6 +30,7 @@ export const ADMIN_CONSOLE_COMMANDS_SCRIPT = `(() => {
         cmdFormFeedback: document.getElementById('cmdFormFeedback'),
         cancelCommandBtn: document.getElementById('cancelCommandBtn'),
         saveCommandBtn: document.getElementById('saveCommandBtn'),
+        closeCommandDrawerBtn: document.getElementById('closeCommandDrawerBtn'),
       };
 
       function setText(node, value) {
@@ -506,6 +507,20 @@ export const ADMIN_CONSOLE_COMMANDS_SCRIPT = `(() => {
 
         if (ui.newCommandBtn) ui.newCommandBtn.addEventListener('click', openCreate);
         if (ui.cancelCommandBtn) ui.cancelCommandBtn.addEventListener('click', closeForm);
+        if (ui.closeCommandDrawerBtn) ui.closeCommandDrawerBtn.addEventListener('click', closeForm);
+        if (ui.commandFormPanel) {
+          ui.commandFormPanel.addEventListener('click', (event) => {
+            const target = event.target;
+            if (target && target.getAttribute && target.getAttribute('data-close-command-drawer') === 'true') {
+              closeForm();
+            }
+          });
+        }
+        window.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && ui.commandFormPanel && !ui.commandFormPanel.hidden) {
+            closeForm();
+          }
+        });
         if (ui.commandForm) ui.commandForm.addEventListener('submit', submitForm);
 
         if (ui.commandsTableBody) {

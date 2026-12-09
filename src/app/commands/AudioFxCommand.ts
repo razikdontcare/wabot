@@ -9,9 +9,14 @@ import { BotConfig, log } from "../../infrastructure/config/config.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
+  buildMediaMessageContent,
   DEFAULT_MAX_MEDIA_BYTES,
   downloadMediaFromMessageOrQuote,
 } from "../../shared/utils/mediaHelper.js";
+import {
+  WHATSAPP_AUDIO_FFMPEG_FLAGS,
+  WHATSAPP_AUDIO_MIMETYPE,
+} from "../../shared/utils/ffmpeg.js";
 
 export const AUDIO_FX_PRESETS: Record<
   string,
@@ -58,11 +63,11 @@ export const AUDIO_FX_PRESETS: Record<
 
 export const AUDIO_FX_NAMES = Object.keys(AUDIO_FX_PRESETS);
 
-export async function applyAudioEffect(
+export async function applyAudioEffectToFile(
   inputBuffer: Buffer,
   presetName: string,
   outputAsOggOpus: boolean,
-): Promise<Buffer> {
+): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
   const preset = AUDIO_FX_PRESETS[presetName];
   if (!preset) {
     throw new Error(`Efek tidak dikenal: ${presetName}`);
@@ -72,6 +77,7 @@ export async function applyAudioEffect(
   await fs.mkdir(workDir, { recursive: true });
   const inPath = join(workDir, "input.media");
   const outPath = join(workDir, outputAsOggOpus ? "output.ogg" : "output.mp3");
+  const cleanup = () => fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
 
   try {
     await fs.writeFile(inPath, inputBuffer);
@@ -84,7 +90,7 @@ export async function applyAudioEffect(
       "-af",
       preset.filter,
       ...(outputAsOggOpus
-        ? ["-c:a", "libopus", "-b:a", "64k", "-vbr", "on"]
+        ? [...WHATSAPP_AUDIO_FFMPEG_FLAGS, "-b:a", "64k", "-vbr", "on"]
         : ["-c:a", "libmp3lame", "-b:a", "128k"]),
       outPath,
     ];
@@ -105,9 +111,28 @@ export async function applyAudioEffect(
       });
     });
 
-    return await fs.readFile(outPath);
+    await fs.unlink(inPath).catch(() => {});
+    return { filePath: outPath, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+export async function applyAudioEffect(
+  inputBuffer: Buffer,
+  presetName: string,
+  outputAsOggOpus: boolean,
+): Promise<Buffer> {
+  const result = await applyAudioEffectToFile(
+    inputBuffer,
+    presetName,
+    outputAsOggOpus,
+  );
+  try {
+    return await fs.readFile(result.filePath);
   } finally {
-    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await result.cleanup();
   }
 }
 
@@ -194,17 +219,38 @@ Reply audio -> ${BotConfig.prefix}audiofx slowed --file`,
       }
 
       const sendAsPtt = forceVn ? true : forceFile ? false : Boolean(media.ptt);
-      const outputBuffer = await applyAudioEffect(
+      const outputAsOggOpus = !forceFile;
+      const output = await applyAudioEffectToFile(
         media.buffer,
         presetKey,
-        sendAsPtt,
+        outputAsOggOpus,
       );
 
-      await sock.sendMessage(jid, {
-        audio: outputBuffer,
-        mimetype: sendAsPtt ? "audio/ogg; codecs=opus" : "audio/mpeg",
-        ptt: sendAsPtt,
-      });
+      try {
+        if (forceFile) {
+          await sock.sendMessage(
+            jid,
+            buildMediaMessageContent({
+              type: "document",
+              media: { url: output.filePath },
+              mimetype: "audio/mpeg",
+              fileName: `audiofx-${presetKey}.mp3`,
+            }),
+          );
+        } else {
+          await sock.sendMessage(
+            jid,
+            buildMediaMessageContent({
+              type: "audio",
+              media: { url: output.filePath },
+              mimetype: WHATSAPP_AUDIO_MIMETYPE,
+              ptt: sendAsPtt,
+            }),
+          );
+        }
+      } finally {
+        await output.cleanup();
+      }
     } catch (error) {
       log.error("Error in !audiofx command:", error);
       await sock.sendMessage(jid, {
