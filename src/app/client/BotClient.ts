@@ -11,6 +11,7 @@ import {
   type SocketConfig,
 } from "baileys";
 import { CommandHandler } from "../handlers/CommandHandler.js";
+import { handleIncomingCalls } from "../handlers/callAutoReject.js";
 import { handleStickerAudioReply } from "../handlers/stickerAudioReplies.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
@@ -66,6 +67,69 @@ const logger = createSilentLogger();
 const MAX_RECONNECT_ATTEMPTS = 5;
 // Delay between reconnection attempts (in ms)
 const RECONNECT_INTERVAL = 3000;
+
+export const DEFAULT_RECENT_MESSAGE_CACHE: NonNullable<
+  SocketConfig["recentMessageCache"]
+> = {
+  maxMessages: 512,
+};
+
+export type DisconnectAction = "logout" | "stop" | "reconnect";
+
+/**
+ * Maps a Baileys v7.2.0+ DisconnectReason status code to the bot's recovery action:
+ * - `loggedOut` (401): clear credentials and start fresh pairing.
+ * - `connectionReplaced` (440): stop reconnecting while keeping credentials intact.
+ * - Everything else (including `connectionLost` 408 and `badSession` 500): reconnect with backoff.
+ */
+export function classifyDisconnectAction(
+  statusCode: number | undefined,
+): DisconnectAction {
+  if (statusCode === DisconnectReason.loggedOut) {
+    return "logout";
+  }
+  if (statusCode === DisconnectReason.connectionReplaced) {
+    return "stop";
+  }
+  return "reconnect";
+}
+
+export async function ensureMessagesIndexes(collection: {
+  createIndex: (
+    indexSpec: Record<string, 1 | -1>,
+    options?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  dropIndex: (indexName: string) => Promise<unknown>;
+}): Promise<void> {
+  await collection
+    .createIndex(
+      { createdAt: 1 },
+      { expireAfterSeconds: 7 * 24 * 60 * 60 }, // 7 days
+    )
+    .catch((err) => log.error("Failed to create messages TTL index:", err));
+
+  // Migrate legacy (remoteJid, id) unique index to include fromMe (Baileys v7.2.0).
+  await collection.dropIndex("remoteJid_1_id_1").catch((err: unknown) => {
+    const code = (err as { code?: number; codeName?: string })?.code;
+    const codeName = (err as { codeName?: string })?.codeName;
+    if (
+      code !== 27 &&
+      code !== 26 &&
+      codeName !== "IndexNotFound" &&
+      codeName !== "NamespaceNotFound"
+    ) {
+      log.warn("Failed to drop legacy messages unique index:", err);
+    }
+  });
+
+  await collection
+    .createIndex({ remoteJid: 1, id: 1, fromMe: 1 }, { unique: true })
+    .catch((err) => log.error("Failed to create messages unique index:", err));
+
+  await collection
+    .createIndex({ remoteJid: 1, createdAt: -1 })
+    .catch((err) => log.error("Failed to create messages chat index:", err));
+}
 
 export class BotClient {
   public currentQR: string | null = null; // Store current QR code
@@ -134,22 +198,12 @@ export class BotClient {
         this.mongoClient = await getMongoClient();
         this.usageService = new CommandUsageService(this.mongoClient);
 
-        // Ensure TTL index on messages collection (expire after 7 days)
+        // Ensure TTL and composite (remoteJid, id, fromMe) indexes on messages collection
         const dbName = process.env.NODE_ENV !== "production"
           ? `${BotConfig.sessionName}_dev`
           : BotConfig.sessionName;
         const db = this.mongoClient.db(dbName);
-        await db.collection("messages").createIndex(
-          { createdAt: 1 },
-          { expireAfterSeconds: 7 * 24 * 60 * 60 } // 7 days
-        ).catch(err => log.error("Failed to create messages TTL index:", err));
-        await db.collection("messages").createIndex(
-          { remoteJid: 1, id: 1 },
-          { unique: true }
-        ).catch(err => log.error("Failed to create messages unique index:", err));
-        await db.collection("messages").createIndex(
-          { remoteJid: 1, createdAt: -1 }
-        ).catch(err => log.error("Failed to create messages chat index:", err));
+        await ensureMessagesIndexes(db.collection("messages"));
 
         this.authState = await useMongoDBAuthState(
           // process.env.MONGO_URI!,
@@ -182,6 +236,7 @@ export class BotClient {
           retryRequestDelayMs: 2000, // Retry delay for failed requests
           browser: Browsers.macOS("Desktop"),
           markOnlineOnConnect: true,
+          recentMessageCache: DEFAULT_RECENT_MESSAGE_CACHE,
           shouldIgnoreJid: (jid) => isJidBroadcast(jid),
           patchMessageBeforeSending: (message, _jids) => {
             // The function should only return the modified message, not an array
@@ -252,20 +307,16 @@ export class BotClient {
         if (connection === "close") {
           const statusCode = (lastDisconnect?.error as Boom)?.output
             ?.statusCode;
-          // We should only permanently disconnect/logout if explicitly logged out or session is bad
-          const isPermanentLogout = 
-            statusCode === DisconnectReason.loggedOut || 
-            statusCode === DisconnectReason.badSession;
-          const shouldReconnect = !isPermanentLogout;
+          const action = classifyDisconnectAction(statusCode);
 
           log.warn(
-            "Connection closed due to %s (statusCode=%s), reconnection status: %s",
+            "Connection closed due to %s (statusCode=%s), recovery action: %s",
             lastDisconnect?.error?.message,
             statusCode ?? "unknown",
-            shouldReconnect ? "will reconnect" : "permanent disconnect",
+            action,
           );
 
-          if (shouldReconnect) {
+          if (action === "reconnect") {
             // Implement progressive reconnect with exponential backoff
             this.reconnectAttempts++;
 
@@ -291,6 +342,19 @@ export class BotClient {
               );
               this.cleanupSocket();
               setTimeout(() => this.start(), fallbackDelay);
+            }
+          } else if (action === "stop") {
+            log.error(
+              "Session replaced by another active client (statusCode=440). Halting auto-reconnect and keeping credentials intact to prevent a reconnect loop.",
+            );
+            this.currentQR = null;
+            this.cleanupSocket();
+            if (broadcastQRUpdate) {
+              broadcastQRUpdate("disconnected", {
+                hasQR: false,
+                connected: false,
+                reason: "connectionReplaced",
+              });
             }
           } else {
             this.resetAndLogout();
@@ -538,6 +602,13 @@ export class BotClient {
           this.groupCache.set(event.id, metadata);
         }
       });
+
+      this.sock.ev.on("call", (calls) => {
+        const activeSock = this.sock;
+        if (activeSock) {
+          void handleIncomingCalls(activeSock, calls);
+        }
+      });
     } catch (error) {
       log.error("Error in start method:", error);
       this.reconnectAttempts++;
@@ -732,12 +803,13 @@ export class BotClient {
         : BotConfig.sessionName;
       const db = activeClient.db(dbName);
 
+      const fromMe = Boolean(m.key.fromMe);
       await db.collection("messages").updateOne(
-        { remoteJid: m.key.remoteJid, id: m.key.id },
+        { remoteJid: m.key.remoteJid, id: m.key.id, fromMe },
         {
           $set: {
             message: m.message,
-            fromMe: Boolean(m.key.fromMe),
+            fromMe,
             participant: m.key.participant || m.key.remoteJid,
             ...(pushName ? { pushName } : {}),
             timestamp: m.messageTimestamp,
