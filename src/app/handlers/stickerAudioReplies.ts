@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
-import { areJidsSameUser, downloadMediaMessage, type WAMessage } from "baileys";
+import {
+  areJidsSameUser,
+  downloadMediaMessage,
+  normalizeMessageContent,
+  type WAMessage,
+} from "baileys";
 import NodeCache from "node-cache";
 import type { Logger } from "pino";
 import { log } from "../../infrastructure/config/config.js";
 import type { WebSocketInfo } from "../../shared/types/types.js";
-import {
-  MAX_SOUND_STICKER_BYTES,
-  sendSoundSticker,
-} from "../../shared/utils/soundSticker.js";
+import { sendSoundSticker } from "../../shared/utils/soundSticker.js";
+import { MAX_STICKER_BYTES } from "../../shared/utils/stickerLimits.js";
 import { resolveSourceModule } from "../../shared/utils/sourcePaths.js";
 import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 import { WorkerPool } from "../../shared/utils/WorkerPool.js";
@@ -39,11 +42,11 @@ export async function requestStickerAudio(
   command: WAMessage,
   options: StickerAudioOptions,
 ): Promise<boolean> {
-  const content = command.message?.ephemeralMessage?.message ?? command.message;
+  const content = normalizeMessageContent(command.message);
   if (content?.videoMessage) return false;
 
   const reply = content?.extendedTextMessage?.contextInfo;
-  const quoted = reply?.quotedMessage;
+  const quoted = normalizeMessageContent(reply?.quotedMessage);
   const imageMessage = content?.imageMessage ?? quoted?.imageMessage;
   const stickerMessage = quoted?.stickerMessage;
   if (!imageMessage && !stickerMessage && !quoted?.lottieStickerMessage)
@@ -96,9 +99,7 @@ export function takeStickerAudioDraft(
   user: string,
   message: WAMessage,
 ): StickerAudioDraft | undefined {
-  const incoming =
-    message.message?.ephemeralMessage?.message ?? message.message;
-  const content = incoming?.documentWithCaptionMessage?.message ?? incoming;
+  const content = normalizeMessageContent(message.message);
   const document = content?.documentMessage;
   const audio =
     content?.audioMessage ??
@@ -191,7 +192,7 @@ export async function handleStickerAudioReply(
       hash,
       existingSticker,
     ]);
-    if (sticker.length > MAX_SOUND_STICKER_BYTES) {
+    if (sticker.length > MAX_STICKER_BYTES) {
       await sock.sendMessage(jid, {
         text: `${draft.errorEmoji} Sticker bersuaranya terlalu besar. Coba lagi dengan gambar atau sticker yang lebih kecil.`,
       });

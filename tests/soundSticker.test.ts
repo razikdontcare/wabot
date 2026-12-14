@@ -141,3 +141,20 @@ it("relays a video with identical frames as an animated sticker with matching Op
   expect(audioMetadata?.seconds).toBe(10);
   expect(Buffer.from(audioMetadata!.fileSha256!).toString("base64")).toBe(hash);
 }, 15_000);
+
+it("compresses detailed video before tagging silent and sound stickers", async () => {
+  const video = execFileSync("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i",
+    "testsrc2=size=512x512:rate=10,noise=alls=40:allf=t",
+    "-t", "2", "-c:v", "mpeg4", "-q:v", "2", "-f", "matroska", "pipe:1",
+  ], { maxBuffer: 8 * 1024 * 1024 });
+  const visual = await createAnimatedSticker(video, true, "mkv");
+  for (const hash of [undefined, "sound-hash"]) {
+    const tagged = await addExif(visual, "Pack", "Author", hash);
+    expect(tagged.length).toBeLessThanOrEqual(950_000);
+    const image = new webpmux.Image();
+    await image.load(Buffer.from(tagged));
+    expect(image.hasAnim).toBe(true);
+    expect(image.frames.length).toBeLessThan(20);
+  }
+}, 30000);

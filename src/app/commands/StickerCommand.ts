@@ -1,4 +1,4 @@
-import { downloadMediaMessage, proto, WAMessage } from "baileys";
+import { downloadMediaMessage, normalizeMessageContent, proto, WAMessage } from "baileys";
 import { CommandInfo, CommandInterface } from "../handlers/CommandInterface.js";
 import { requestStickerAudio } from "../handlers/stickerAudioReplies.js";
 import {
@@ -18,10 +18,8 @@ import {
 } from "../../shared/utils/fetchClient.js";
 import { WorkerPool } from "../../shared/utils/WorkerPool.js";
 import { resolveSourceModule } from "../../shared/utils/sourcePaths.js";
-import {
-  MAX_SOUND_STICKER_BYTES,
-  sendSoundSticker,
-} from "../../shared/utils/soundSticker.js";
+import { sendSoundSticker } from "../../shared/utils/soundSticker.js";
+import { MAX_STICKER_BYTES } from "../../shared/utils/stickerLimits.js";
 import { createHash } from "node:crypto";
 import type { Logger } from "pino";
 
@@ -159,7 +157,9 @@ export class StickerCommand extends CommandInterface {
       }
 
       // Priority 3: Quoted message
-      const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+      const quotedMsg = normalizeMessageContent(
+        msg.message?.extendedTextMessage?.contextInfo?.quotedMessage,
+      );
       if (quotedMsg) {
         const baseQuotedMsg: proto.IWebMessageInfo = {
           key: {
@@ -363,6 +363,9 @@ export class StickerCommand extends CommandInterface {
       let mediaBuffer: Buffer | null = null;
       let mediaType: "image" | "video" | null = null;
       let sourceExtension = "mp4";
+      const quoted = normalizeMessageContent(
+        msg.message?.extendedTextMessage?.contextInfo?.quotedMessage,
+      );
 
       // Priority 1: Check direct media message (image/video sent with command in caption)
       if (msg.message?.imageMessage) {
@@ -398,10 +401,7 @@ export class StickerCommand extends CommandInterface {
         mediaBuffer = stream ? Buffer.from(stream) : null;
       }
       // Priority 2: Check for quoted/replied message
-      else if (msg.message?.extendedTextMessage?.contextInfo?.quotedMessage) {
-        const quoted =
-          msg.message.extendedTextMessage.contextInfo.quotedMessage;
-
+      else if (quoted) {
         if (quoted.imageMessage) {
           mediaType = "image";
           const quotedMsg: proto.IWebMessageInfo = {
@@ -647,19 +647,16 @@ export class StickerCommand extends CommandInterface {
         );
 
         const sticker = Buffer.from(exifResult);
+        if ((mediaType === "video" || audio) && sticker.length > MAX_STICKER_BYTES) {
+          await sock.sendMessage(jid, {
+            text: `${config.emoji.error} Sticker masih lebih dari 950 KB setelah dikompres. Coba potong videonya lebih pendek ya!`,
+          });
+          return;
+        }
         if (audio) {
-          if (sticker.length > MAX_SOUND_STICKER_BYTES) {
-            await sock.sendMessage(jid, {
-              text: `${config.emoji.error} Sticker bersuaranya terlalu besar. Coba potong videonya lebih pendek ya!`,
-            });
-            return;
-          }
           await sendSoundSticker(sock, jid, sticker, audio);
         } else {
-          await sock.sendMessage(jid, {
-            sticker,
-            isAnimated: mediaType === "video",
-          });
+          await sock.sendMessage(jid, { sticker });
         }
 
         log.info(`Sticker created for user ${user} in ${jid}`);
