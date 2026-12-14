@@ -13,6 +13,7 @@ import {
   convertMp3ToOgg,
   convertVideoToAudio,
   prepareWhatsAppAudio,
+  prepareWhatsAppVideo,
   WHATSAPP_AUDIO_FFMPEG_FLAGS,
 } from "../src/shared/utils/ffmpeg.js";
 import { send_chat_media } from "../src/shared/utils/ai_tools.js";
@@ -127,7 +128,7 @@ describe("Baileys media message builders", () => {
   });
 });
 
-describe("FFmpeg WhatsApp audio compliance", () => {
+describe("FFmpeg WhatsApp media compliance", () => {
   it("exposes official Baileys libopus/mono/avoid_negative_ts flags", () => {
     expect(WHATSAPP_AUDIO_MIMETYPE).toBe("audio/ogg; codecs=opus");
     expect([...WHATSAPP_AUDIO_FFMPEG_FLAGS]).toEqual([
@@ -138,6 +139,30 @@ describe("FFmpeg WhatsApp audio compliance", () => {
       "-avoid_negative_ts",
       "make_zero",
     ]);
+  });
+
+  it.skipIf(!hasMediaTools)("prepares video with LFE+LFE2 audio as stereo AAC", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wa-video-"));
+    const input = join(dir, "input.mov");
+    let prepared: Awaited<ReturnType<typeof prepareWhatsAppVideo>>;
+    try {
+      execFileSync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=0.3",
+        "-f", "lavfi", "-i", "aevalsrc=sin(440*t)|sin(880*t):c=LFE+LFE2:d=0.3",
+        "-c:v", "mpeg4", "-c:a", "pcm_s16le", input,
+      ]);
+      prepared = await prepareWhatsAppVideo(input);
+      if (!prepared) throw new Error("Expected video conversion");
+      const probe = JSON.parse(execFileSync("ffprobe", [
+        "-v", "error", "-select_streams", "a:0", "-show_entries",
+        "stream=codec_name,channel_layout", "-of", "json", prepared.filePath,
+      ], { encoding: "utf8" }));
+      expect(probe.streams[0]).toMatchObject({ codec_name: "aac", channel_layout: "stereo" });
+      expect(await prepareWhatsAppVideo(prepared.filePath)).toBeUndefined();
+    } finally {
+      await prepared?.cleanup();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(!hasMediaTools)("prepareWhatsAppAudio converts stereo MP3 to mono OGG/Opus and skips already-compliant OGG", async () => {

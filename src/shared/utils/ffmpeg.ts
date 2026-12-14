@@ -46,6 +46,7 @@ interface MediaProbe {
         pix_fmt?: string;
         has_b_frames?: number;
         channels?: number;
+        channel_layout?: string;
     }[];
 }
 
@@ -56,7 +57,7 @@ export async function prepareWhatsAppVideo(inputPath: string): Promise<{
 } | undefined> {
     const {stdout} = await execFileAsync('ffprobe', [
         '-v', 'error', '-show_entries',
-        'format=format_name:stream=codec_type,codec_name,profile,pix_fmt,has_b_frames',
+        'format=format_name:stream=codec_type,codec_name,profile,pix_fmt,has_b_frames,channels,channel_layout',
         '-of', 'json', inputPath,
     ], {timeout: 30_000});
     const {format, streams} = JSON.parse(stdout) as MediaProbe;
@@ -67,7 +68,9 @@ export async function prepareWhatsAppVideo(inputPath: string): Promise<{
 
     const compatibleProfile = ['Baseline', 'Constrained Baseline', 'Main'].includes(video.profile ?? '') ||
         (video.profile === 'High' && video.has_b_frames === 0);
-    if (extname(inputPath).toLowerCase() === '.mp4' && format.format_name.split(',').includes('mp4') &&
+    const twoChannelAudio = audio[0]?.channels === 2;
+    const unusualLayout = twoChannelAudio && audio[0].channel_layout !== 'stereo';
+    if (!unusualLayout && extname(inputPath).toLowerCase() === '.mp4' && format.format_name.split(',').includes('mp4') &&
         videos.length === 1 && video.codec_name === 'h264' && video.pix_fmt === 'yuv420p' && compatibleProfile &&
         audio.length <= 1 && audio.every(stream => stream.codec_name === 'aac')) {
         return;
@@ -81,6 +84,8 @@ export async function prepareWhatsAppVideo(inputPath: string): Promise<{
             '-map', '0:V:0', '-map', '0:a:0?',
             '-vf', 'scale=ceil(iw/2)*2:ceil(ih/2)*2',
             '-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'veryfast',
+            // Layout can change to LFE+LFE2 mid-stream. Map by index before resampling.
+            ...(twoChannelAudio ? ['-af', 'channelmap=map=0|1:channel_layout=stereo'] : []),
             '-c:a', 'aac', '-profile:a', 'aac_low', '-ac', '2', '-movflags', '+faststart', filePath,
         ], 300_000);
         const {size} = await fs.stat(filePath);
