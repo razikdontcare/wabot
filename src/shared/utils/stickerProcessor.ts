@@ -1,3 +1,4 @@
+import { MAX_STICKER_BYTES } from "./stickerLimits.js";
 import sharp from "sharp";
 import { execFile, spawn } from "child_process";
 import { promises as fs } from "fs";
@@ -253,62 +254,56 @@ export async function createAnimatedSticker(
 
     // Build ffmpeg filter for sticker conversion.
     const isGifSource = safeExtension === "gif";
-    const targetFps = isGifSource ? 18 : 10;
-    const vfParts = ["format=rgba"];
-
-    if (isGifSource) {
-      vfParts.push("setpts=PTS/1.12");
-    }
-
-    vfParts.push(`fps=${targetFps}`);
-
+    const filters: string[] = [];
     if (useCrop) {
-      vfParts.push(
+      filters.push(
         "scale=512:512:force_original_aspect_ratio=increase:flags=lanczos",
         "crop=512:512",
       );
     } else {
-      vfParts.push(
+      filters.push(
         "scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos",
         "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
       );
     }
 
-    vfParts.push("setsar=1");
-    const vf = vfParts.join(",");
+    filters.push("setsar=1");
+    // Reserve space for pack metadata and the optional audio hash.
+    const targetBytes = MAX_STICKER_BYTES - 4096;
+    const profiles = [
+      { fps: isGifSource ? 18 : 10, quality: 75 },
+      { fps: isGifSource ? 12 : 8, quality: 48 },
+      { fps: 6, quality: 28 },
+      { fps: 4, quality: 14 },
+    ];
 
-    await executeFFmpeg([
-      "-i",
-      inputPath,
-      "-t",
-      String(MAX_STICKER_DURATION_SECONDS),
-      "-vf",
-      vf,
-      "-vsync",
-      "0",
-      "-c:v",
-      "libwebp_anim",
-      "-pix_fmt",
-      "rgba",
-      "-lossless",
-      "0",
-      "-compression_level",
-      "6",
-      "-q:v",
-      "75",
-      "-loop",
-      "0",
-      "-preset",
-      "picture",
-      "-an",
-      "-f",
-      "webp",
-      "-y",
-      outputPath,
-    ]);
+    for (const { fps, quality } of profiles) {
+      const vf = [
+        ...(isGifSource ? ["setpts=PTS/1.12"] : []),
+        `fps=${fps}`,
+        "format=rgba",
+        ...filters,
+      ].join(",");
+      await executeFFmpeg([
+        "-i", inputPath,
+        "-t", String(MAX_STICKER_DURATION_SECONDS),
+        "-vf", vf,
+        "-vsync", "0",
+        "-c:v", "libwebp_anim",
+        "-pix_fmt", "rgba",
+        "-lossless", "0",
+        "-compression_level", "6",
+        "-quality", String(quality),
+        "-loop", "0",
+        "-preset", "picture",
+        "-an",
+        "-f", "webp",
+        "-y", outputPath,
+      ]);
+      if ((await fs.stat(outputPath)).size <= targetBytes) break;
+    }
 
-    const result = await fs.readFile(outputPath);
-    return normalizeStickerWebp(new Uint8Array(result));
+    return normalizeStickerWebp(await fs.readFile(outputPath));
   } finally {
     await Promise.allSettled([
       fs.unlink(inputPath).catch(() => {}),

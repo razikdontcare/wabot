@@ -1,6 +1,7 @@
 import {
   AnyMessageContent,
   downloadMediaMessage,
+  normalizeMessageContent,
   proto,
   WAMediaUpload,
   WAMessage,
@@ -42,7 +43,7 @@ export interface QuotedContextInfo {
 export function getContextInfo(
   msg: proto.IWebMessageInfo,
 ): proto.IContextInfo | null | undefined {
-  const m = msg.message;
+  const m = normalizeMessageContent(msg.message);
   if (!m) return undefined;
   return (
     m.extendedTextMessage?.contextInfo ??
@@ -50,7 +51,7 @@ export function getContextInfo(
     m.videoMessage?.contextInfo ??
     m.audioMessage?.contextInfo ??
     m.documentMessage?.contextInfo ??
-    m.documentWithCaptionMessage?.message?.documentMessage?.contextInfo
+    m.stickerMessage?.contextInfo
   );
 }
 
@@ -91,26 +92,6 @@ export function getQuotedContext(
   };
 }
 
-function unwrapMessageContainer(
-  message?: proto.IMessage | null,
-): proto.IMessage | null {
-  let current = message ?? null;
-  for (let i = 0; i < 4 && current; i++) {
-    if (current.ephemeralMessage?.message) {
-      current = current.ephemeralMessage.message;
-    } else if (current.viewOnceMessage?.message) {
-      current = current.viewOnceMessage.message;
-    } else if (current.viewOnceMessageV2?.message) {
-      current = current.viewOnceMessageV2.message;
-    } else if (current.documentWithCaptionMessage?.message) {
-      current = current.documentWithCaptionMessage.message;
-    } else {
-      break;
-    }
-  }
-  return current;
-}
-
 function detectMediaMeta(
   message: proto.IMessage | null,
   allowedKinds: ExtractedMediaKind[],
@@ -123,7 +104,7 @@ function detectMediaMeta(
   seconds?: number;
   fileLength?: number;
 } | null {
-  const unwrapped = unwrapMessageContainer(message);
+  const unwrapped = normalizeMessageContent(message);
   if (!unwrapped) return null;
 
   if (allowedKinds.includes("image") && unwrapped.imageMessage) {
@@ -202,7 +183,7 @@ export async function downloadMediaFromMessageOrQuote(
           id: ctx?.stanzaId || "",
           participant: ctx?.participant || undefined,
         },
-        message: unwrapMessageContainer(quotedMessage) ?? quotedMessage,
+        message: quotedMessage,
       };
     }
   }

@@ -1,10 +1,12 @@
-import { describe, expect, it, mock } from "bun:test";
+import { describe, expect, it, mock, spyOn } from "bun:test";
+import * as config from "../src/infrastructure/config/config.js";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildMediaMessageContent,
+  downloadMediaFromMessageOrQuote,
   WHATSAPP_AUDIO_MIMETYPE,
 } from "../src/shared/utils/mediaHelper.js";
 import {
@@ -19,6 +21,21 @@ import { deprecated_DownloaderCommand as CobaltCommand } from "../src/app/comman
 const hasMediaTools = Boolean(Bun.which("ffmpeg") && Bun.which("ffprobe"));
 
 describe("Baileys media message builders", () => {
+  it("checks the visual size of a wrapped sound sticker before downloading", async () => {
+    const message = {
+      audioStickerMessage: { message: { stickerMessage: { fileLength: 101 } } },
+    };
+    const socket = {} as Parameters<typeof downloadMediaFromMessageOrQuote>[2];
+    for (const content of [
+      message,
+      { extendedTextMessage: { contextInfo: { quotedMessage: message } } },
+    ]) {
+      await expect(
+        downloadMediaFromMessageOrQuote({ key: {}, message: content }, "123@g.us", socket, ["sticker"], 100),
+      ).rejects.toThrow("Ukuran file terlalu besar");
+    }
+  });
+
   it("builds image messages with optional caption and viewOnce without fileName", () => {
     const payload = buildMediaMessageContent({
       type: "image",
@@ -337,14 +354,19 @@ describe("CobaltCommand GIF sending", () => {
       { type: "gif", url: "https://cdn.example.com/anim.mp4" },
     ]);
 
-    await cmd.handleCommand(
-      ["https://example.com/post"],
-      "123@s.whatsapp.net",
-      "user@s.whatsapp.net",
-      mockSock,
-      {} as any,
-      {} as any,
-    );
+    const getConfig = spyOn(config, "getCurrentConfig").mockResolvedValue(config.BotConfig);
+    try {
+      await cmd.handleCommand(
+        ["https://example.com/post"],
+        "123@s.whatsapp.net",
+        "user@s.whatsapp.net",
+        mockSock,
+        {} as any,
+        {} as any,
+      );
+    } finally {
+      getConfig.mockRestore();
+    }
 
     const gifMsg = sent.find((m) => m.video);
     expect(gifMsg).toEqual({

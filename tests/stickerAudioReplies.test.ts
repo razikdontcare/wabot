@@ -77,6 +77,30 @@ it("pairs a quoted image only with the original user's reply to the bot prompt",
   ).toBeUndefined();
 });
 
+it("uses a quoted sound sticker as the visual for replacement audio", async () => {
+  const { socket } = makeSocket();
+  const stickerMessage = {
+    mimetype: "image/webp",
+    directPath: "/visual",
+    audioMessage: { directPath: "/original-audio" },
+  };
+  const command: WAMessage = {
+    key: { remoteJid: chat, participant: user, id: "command" },
+    message: {
+      extendedTextMessage: {
+        contextInfo: {
+          stanzaId: "sound-sticker",
+          quotedMessage: { audioStickerMessage: { message: { stickerMessage } } },
+        },
+      },
+    },
+  };
+  expect(await requestStickerAudio(socket, chat, user, command, settings)).toBe(true);
+  const draft = takeStickerAudioDraft(chat, user, replyWithAudio(promptId));
+  expect(draft?.visual.key.id).toBe("sound-sticker");
+  expect(draft?.visual.message?.stickerMessage).toEqual(stickerMessage);
+});
+
 it("keeps an existing animated WebP as the visual and accepts an audio document", async () => {
   const { socket } = makeSocket();
   const stickerMessage = { mimetype: "image/webp", isAnimated: true };
