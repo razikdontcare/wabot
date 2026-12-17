@@ -28,7 +28,6 @@ import {
 } from "../../infrastructure/config/mongo.js";
 import NodeCache from "node-cache";
 import { setCommandHandler } from "../../shared/utils/ai_tools.js";
-import { installSoundStickerEncoder } from "../../shared/utils/soundSticker.js";
 import { isTrackedAIMessageId } from "../../shared/utils/aiReplyTracker.js";
 import { rememberPushName } from "../../shared/utils/pushNameStore.js";
 
@@ -223,7 +222,6 @@ export class BotClient {
         setCommandHandler(this.commandHandler);
         log.info("CommandHandler re-initialized successfully");
 
-        installSoundStickerEncoder();
         // Create a new socket connection
         this.sock = makeWASocket({
           auth: state,
