@@ -130,7 +130,7 @@ describe("AskAICommand UX & Streaming", () => {
     );
 
     expect(calledModels).toEqual([
-      "deepseek-v4.1-flash-1017:tencent",
+      "deepseek-v4.1-flash-1214",
       "glm-5.3-flash",
     ]);
     expect(res.text).toBe("Berhasil lewat fallback.");

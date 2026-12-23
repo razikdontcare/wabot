@@ -29,7 +29,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `MONGO_URI` | MongoDB connection string |
 | `SUMOPOD_API_KEY` | API key for Sumopod AI (OpenAI-compatible) |
 | `SUMOPOD_BASE_URL` | Base URL for Sumopod AI (default: `https://ai.sumopod.com/v1`) |
-| `AI_MODEL` | Default AI model key or ID (`glm`/`glm-5.3-flash` default, `deepseek`/`deepseek-v4.1-flash-1017:tencent`) |
+| `AI_MODEL` | Default AI model key or ID (`glm`/`glm-5.3-flash` default, `deepseek`/`deepseek-v4.1-flash-1214`) |
 | `TAVILY_API_KEY` | API key for Tavily search |
 | `EXA_API_KEY` | API key for Exa search and extract (primary) |
 | `SAUCENAO_API_KEY` | Optional API key for SauceNAO artwork reverse-search in `!sauce` (falls back to free `trace.moe` when unset) |
@@ -86,7 +86,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | Path | Purpose | Exports | #layer | #domain |
 | :--- | :--- | :--- | :--- | :--- |
 | `src/domain/services/AIConversationService.ts` | Manages AI chat history scoped per `${jid}:${user}` (30 min TTL) with background auto-summarization | `AIConversationService`, `buildConversationSessionKey`, `AIMessage`, `AIConversationSession` | #domain | #ai |
-| `src/domain/services/AIProviderRouterService.ts` | Routes AI requests to Sumopod OpenAI-compatible models (`glm-5.3-flash` default, `deepseek-v4.1-flash-1017:tencent`) | `AIProviderRouterService`, `AIProviderName`, `AIProviderRoute` | #domain | #ai |
+| `src/domain/services/AIProviderRouterService.ts` | Routes AI requests to Sumopod OpenAI-compatible models (`glm-5.3-flash` default, `deepseek-v4.1-flash-1214`) | `AIProviderRouterService`, `AIProviderName`, `AIProviderRoute` | #domain | #ai |
 | `src/domain/services/AIResponseService.ts` | Generates AI responses | `AIResponseService` | #domain | #ai |
 | `src/domain/services/BotConfigService.ts` | Manages dynamic bot configuration in DB | `BotConfigService` | #domain | #config |
 | `src/domain/models/CommandDefinition.ts` | Types, Zod schemas, name/alias rules and constants for stored commands (custom commands + built-in overrides) | `CORE_COMMAND_NAMES`, `COMMAND_NAME_PATTERN`, `MAX_COMMAND_RESPONSE_LENGTH`, `createCustomCommandSchema`, `updateCustomCommandSchema`, `updateBuiltinCommandSchema`, `CustomCommandDefinition`, `StoredCommandRecord` | #domain | #config |
@@ -297,7 +297,7 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **2026-11-26** [minor] (agent/01a21754-4212-7f93-8b07-e2ad8360a330): Added `sticker --audio` to send animated WebP stickers with audio from the source video.
 - **2026-11-26** [minor] (agent/01a21754-4212-7f93-8b07-e2ad8360a330): Extended `sticker --audio` to pair an image or an existing WebP sticker with a separate voice note or audio file.
 - **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Upgraded `baileys` from `v7.0.0-rc13` to `^7.1.1` (and `jimp` to `^1.6.1`), removed unused dependencies (`@gradio/client`, `mysql-baileys`, `qrcode-terminal`), hardened `BotClient` `getMessage`/`saveMessageToDb` with `fromMe` filtering (`GHSA-mchp-4q3r-rw7m`), replaced internal `baileys/lib/Utils/logger.js` import with a silent `SocketConfig["logger"]`, and replaced the undeclared `protobufjs/minimal.js` import in `tests/soundSticker.test.ts` with `proto.Message.decode`.
-- **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Migrated AI routing from Groq/Google/OpenRouter/DeepSeek SDKs to Sumopod OpenAI-compatible (`@ai-sdk/openai-compatible` v2, base URL `https://ai.sumopod.com/v1`) with `glm-5.3-flash` (default) and `deepseek-v4.1-flash-1017:tencent` (both multimodal), updated `!ai model` (with `!ai provider` alias), redacted `sumopodApiKey` in `/api/config`, and added `tests/aiProviderRouter.test.ts`.
+- **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Migrated AI routing from Groq/Google/OpenRouter/DeepSeek SDKs to Sumopod OpenAI-compatible (`@ai-sdk/openai-compatible` v2, base URL `https://ai.sumopod.com/v1`) with `glm-5.3-flash` (default) and `deepseek-v4.1-flash-1214` (both multimodal), updated `!ai model` (with `!ai provider` alias), redacted `sumopodApiKey` in `/api/config`, and added `tests/aiProviderRouter.test.ts`.
 - **2026-12-08** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Made `resolveAIModelKey`, `AskAICommand` `!ai model` help/usage text, and `tests/aiProviderRouter.test.ts` derive dynamically from `AI_MODELS` in `config.ts` so adding or removing models only requires editing `AI_MODELS`.
 - **2026-12-08** [patch] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Added an immediate `"thinking..."` status message in `AskAICommand.getAICompletion` before `agent.generate()`, reusing `statusMsgKey` so tool calls edit it in place and keeping the status message after completion.
 - **2026-12-08** [minor] (agent/fc0efc2e-0adf-49b4-978b-faf1da2f1e6e): Upgraded `ai` from `6.0.150` to `^7.1.1` and `@ai-sdk/openai-compatible` from `^2.0.96` to `^3.0.100` (`LanguageModelV4`), migrating `stepCountIs` to `isStepCount` in `AskAgent.ts` and `system` to `instructions` in `RemindCommand.ts`, `RpgNarratorService.ts`, and `RpgWorldService.ts`.

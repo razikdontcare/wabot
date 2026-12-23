@@ -12,7 +12,7 @@ export const SUMOPOD_DEFAULT_BASE_URL = "https://ai.sumopod.com/v1";
 
 export const AI_MODELS = {
   glm: "glm-5.3-flash",
-  deepseek: "deepseek-v4.1-flash-1017:tencent",
+  deepseek: "deepseek-v4.1-flash-1214",
   gpt: "gpt-6-luna",
   hy4: "hy4-flash",
   qwen: "qwen3.8-flash",
