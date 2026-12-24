@@ -53,6 +53,7 @@
     ]
   },
   "dependencies": {
+    "@ai-sdk/mcp": "2.0.110",
     "@ai-sdk/openai-compatible": "^3",
     "@hono/node-server": "^1.14.1",
     "@tavily/core": "^0.7.2",

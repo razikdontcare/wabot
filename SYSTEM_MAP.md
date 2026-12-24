@@ -2,8 +2,8 @@
 
 ## Metadata
 - **map_version**: 1.4.0
-- **last_updated**: 2026-12-18
-- **last_updated_by**: agent/aafc8864-8983-487b-955b-9324085479e0
+- **last_updated**: 2026-12-24
+- **last_updated_by**: agent/d5d2f838-8c2b-4c08-924d-b256e99ac635
 
 ## Project Overview
 WhatsApp bot with AI integration and modular command system. Built with TypeScript/Bun, using Baileys for WhatsApp connectivity and Hono for the API dashboard. Production and Docker execute the TypeScript sources directly (`bun src/index.ts`); there is no compile step and no `dist/` build. Built-in command classes ship as code, while admins can manage data-only custom commands and built-in overrides from the web console (Mongo-backed).
@@ -17,6 +17,7 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
   - `hono`: Web framework for API and dashboard
   - `mongodb`: Persistence (auth, sessions, config, stats)
   - `ai`, `@ai-sdk/openai-compatible`: AI integration (Sumopod OpenAI-compatible gateway)
+  - `@ai-sdk/mcp`: MCP client for `!ai` (pinned to the release that shares `@ai-sdk/provider-utils` with `ai`; bump them together)
   - `sharp`, `jimp`: Image processing
   - `qrcode`, `jsqr`: QR code generation and decoding
   - `highlight.js`: Syntax highlighting for local code snapshots
@@ -39,6 +40,10 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `SEND_MESSAGE_MAX_LENGTH` | Max characters for `/api/send-message` text (default: 4096) |
 | `SEND_MESSAGE_RATE_MAX` | Max `/api/send-message` requests per IP per window (default: 60) |
 | `SEND_MESSAGE_RATE_WINDOW_MS` | Rate-limit window for `/api/send-message` in ms (default: 60000) |
+| `POSE_MCP_RO` | PoseOS MCP read-only token, used for members of `POSE_WORKER_GROUP_JID` |
+| `POSE_MCP_FA` | PoseOS MCP full-access token, used for `POSE_ADMIN_JID` |
+| `POSE_WORKER_GROUP_JID` | WhatsApp group whose members get read-only PoseOS access in `!ai` |
+| `POSE_ADMIN_JID` | WhatsApp JID(s) with full PoseOS access in `!ai` (comma-separated) |
 
 ## Entry Points
 | Type | File | Description |
@@ -137,6 +142,8 @@ WhatsApp bot with AI integration and modular command system. Built with TypeScri
 | `src/infrastructure/web/adminConsoleStyles.ts` | Admin console stylesheet string (editorial Light + obsidian Dark theme tokens, responsive rail/drawer, hairline layout) | `ADMIN_CONSOLE_STYLES` | #infra | #web |
 | `src/infrastructure/web/adminConsoleScript.ts` | Admin console client logic (hash-synced tab views, mobile drawer, Light/Dark theme persistence, SSE QR/log streams, config/roles/analytics APIs) | `ADMIN_CONSOLE_SCRIPT` | #infra | #web |
 | `src/infrastructure/web/commandRoutes.ts` | Hono routes for command management (list/create/update/delete/reset) behind Basic Auth | `registerCommandRoutes`, `toPublicCommandView`, `PublicCommandView` | #infra | #web |
+| `src/infrastructure/mcp/mcpServers.ts` | Registry of MCP servers available to `!ai`, including PoseOS and its admin/worker access rules | `MCP_SERVERS`, `McpServerDefinition`, `McpAccessContext`, `McpGrant`, `resolvePoseAccessLevel` | #infra | #ai |
+| `src/infrastructure/mcp/McpToolService.ts` | Pools MCP connections per server and access level, exposes their tools to `AskAICommand`, and holds `confirm: true` calls until the user's next message | `loadMcpTools`, `LoadedMcpTools`, `resetMcpStateForTests` | #infra | #ai |
 
 ### Shared Layer & Root
 | Path | Purpose | Exports | #layer | #domain |
@@ -244,6 +251,8 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **Command API errors**: `400` invalid JSON/validation (including rename attempts on strict PATCH), `404` unknown command, `409` name/alias collision or illegal delete/reset, `503` Mongo store unavailable (built-in commands keep working).
 - **Gotcha (SVG rendering with sharp)**: Inside SVG `font-family="..."` attributes, always use single quotes around font names (see `SANS_FONT_STACK`/`MONO_FONT_STACK` in `svgHelper.ts`) so `librsvg`/`glib` XML parsing never fails on nested double quotes.
 - **Native AI feature tools**: Data and visual generators (`ai_feature_tools.ts`) are registered directly in `AskAICommand` with `deferLoading: true` behind `tool_search` so `!ai` can answer earthquake/holiday/deals/stock queries or send QR/diagrams/code cards/brat stickers without routing through `execute_bot_command`.
+- **MCP servers in `!ai`**: Add a server by adding an entry to `MCP_SERVERS`; its `resolveAccess` picks the token per sender and chat, or returns `null` to hide the server. Tools are named `<id>_<tool>` and deferred behind `tool_search`. Tokens are read from env at call time and never placed in `BotConfig` (which `/api/config` returns). PoseOS is served only in DMs and `POSE_WORKER_GROUP_JID`, never in other groups.
+- **MCP confirmations**: A tool call with `confirm: true` is not sent to the server until the same call (ignoring `reason`) is repeated in the user's next turn, so the model cannot approve a destructive action by itself.
 - **Baileys media messages (`baileys.wiki/messaging/media-messages`)**: Use `buildMediaMessageContent` (`src/shared/utils/mediaHelper.ts`) and prefer `{ url: filePath | remoteUrl }` over `Buffer` whenever media lives on disk or at a remote URL so Baileys streams and encrypts without loading full files into RAM. Inline WhatsApp audio messages must be mono OGG/Opus (`prepareWhatsAppAudio` with `-c:a libopus -ac 1 -avoid_negative_ts make_zero`) sent with `mimetype: "audio/ogg; codecs=opus"` (never `audio/mp4`, never `fileName` or `caption`); GIFs must be sent as MP4 video with `gifPlayback: true`; `fileName` is only valid on `document` messages.
 
 ## Data Flow: "!help" Command
@@ -316,3 +325,4 @@ starts empty, and deleting documents (or rolling back the image) leaves inert da
 - **2026-12-09** [minor] (agent/73f596cb-3789-416b-9f42-1b3e8680fd89): Added incoming call auto-reject listener (`src/app/handlers/callAutoReject.ts` wired into `BotClient.ts` `"call"` event) that declines live call offers, skips offline replays, silently declines group calls, deduplicates call IDs, sends a polite rate-limited reply to 1:1 callers, and is verified by `tests/callAutoReject.test.ts`.
 - **2026-12-09** [minor] (agent/ff5d6160-3f55-4e19-92e1-b4f20720d2ef): Aligned outbound media sending across commands and AI tools with official Baileys `messaging/media-messages` docs: added `buildMediaMessageContent` (`mediaHelper.ts`) and `prepareWhatsAppAudio` / `convertVideoFileToAudioFile` (`ffmpeg.ts`, using `-c:a libopus -ac 1 -avoid_negative_ts make_zero` and `audio/ogg; codecs=opus`), switched file/remote uploads in `DownloaderCommand`, `YTSearchCommand`, `CobaltCommand`, `AudioFxCommand`, `TrimCommand`, `VideoToAudioCommand`, and `send_chat_media` to `{ url }` streaming, added `gifPlayback: true` for Cobalt GIFs, exposed `gifPlayback`/`ptv`/`ptt`/`viewOnce`/`sticker` on `send_media`, removed invalid `fileName`/`caption` fields on non-document/audio payloads, and added `tests/mediaMessages.test.ts`.
 - **2026-12-18** [minor] (agent/aafc8864-8983-487b-955b-9324085479e0): Upgraded `baileys` from `7.2.1` to `7.2.3`, migrated `sendSoundSticker` (`src/shared/utils/soundSticker.ts`) from the `proto.Message.encode` monkey-patch to Baileys' native `{ sticker, sound, isAnimated }` API, removed `installSoundStickerEncoder` from `BotClient.ts`, and updated `tests/soundSticker.test.ts`.
+- **2026-12-24** [minor] (agent/d5d2f838-8c2b-4c08-924d-b256e99ac635): Added MCP support to `!ai` (`src/infrastructure/mcp/`, `@ai-sdk/mcp`) and connected PoseOS with read-only access for worker group members and full access for the Pose admin, verified by `tests/mcpTools.test.ts`.
