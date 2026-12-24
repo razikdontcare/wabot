@@ -11,7 +11,11 @@ import {
   type AIModelKey,
 } from "../../infrastructure/config/config.js";
 import { getMongoClient } from "../../infrastructure/config/mongo.js";
-import { getUserRolesConsideringAlt } from "../../shared/utils/userRoles.js";
+import { loadMcpTools } from "../../infrastructure/mcp/McpToolService.js";
+import {
+  getEffectiveUserIds,
+  getUserRolesConsideringAlt,
+} from "../../shared/utils/userRoles.js";
 import {
   fetchJoinedGroups,
   resolveGroup,
@@ -493,6 +497,17 @@ export class AskAICommand extends CommandInterface {
     };
     activeRuns.set(sessionKey, activeRun);
 
+    // Started early and awaited after the status bubble; never rejects.
+    const mcpPromise =
+      jid && sock
+        ? loadMcpTools({
+            chatJid: jid,
+            senderIds: getEffectiveUserIds(user, msg),
+            sock,
+            sessionKey,
+          })
+        : null;
+
     try {
       const activePersonality = userPersonalityPreference || "nexa";
       const isGroupChat = Boolean(jid?.endsWith("@g.us"));
@@ -836,6 +851,8 @@ You have identified a research-heavy request. Follow these steps for maximum acc
           }),
           // Native feature tools (deferred behind tool_search so base prompt stays lean)
           ...createNativeFeatureTools(jid && sock ? { jid, sock } : undefined),
+          // Tools from connected MCP servers this sender may use (deferred)
+          ...mcp?.tools,
           // Admin-only tools (all deferred behind tool_search to save prompt tokens)
           ...(isPrivilegedUser
             ? {
@@ -1020,6 +1037,9 @@ You have identified a research-heavy request. Follow these steps for maximum acc
           log.warn("Failed to send initial thinking status:", thinkingErr);
         }
       }
+
+      const mcp = await mcpPromise;
+      if (mcp?.instructions) finalSystemPrompt += mcp.instructions;
 
       const updateStatusBubble = async (text: string) => {
         if (!jid || !sock) return;
