@@ -25,6 +25,8 @@ const ENV_KEYS = [
   "POSE_MCP_FA",
   "POSE_WORKER_GROUP_JID",
   "POSE_ADMIN_JID",
+  "RPANEL_MCP_ADMIN",
+  "RPANEL_MCP_RO",
 ] as const;
 const originalEnv = Object.fromEntries(
   ENV_KEYS.map((key) => [key, process.env[key]]),
@@ -52,6 +54,8 @@ beforeEach(() => {
   process.env.POSE_MCP_FA = "fa-token";
   process.env.POSE_WORKER_GROUP_JID = WORKER_GROUP;
   process.env.POSE_ADMIN_JID = ADMIN;
+  process.env.RPANEL_MCP_ADMIN = "panel-admin";
+  process.env.RPANEL_MCP_RO = "panel-ro";
 });
 
 afterEach(async () => {
@@ -67,7 +71,7 @@ afterAll(() => {
 
 describe("Pose MCP access", () => {
   const level = (chatJid: string, senderIds: string[], sock = createSock().sock) =>
-    resolvePoseAccessLevel({ chatJid, senderIds, sock });
+    resolvePoseAccessLevel({ chatJid, senderIds, isBotAdmin: false, sock });
 
   it("gives the admin full access in DM and in the worker group", async () => {
     expect(await level(ADMIN, [ADMIN])).toBe("admin");
@@ -118,6 +122,7 @@ describe("Pose MCP access", () => {
       pose.resolveAccess({
         chatJid: WORKER_GROUP,
         senderIds: [sender],
+        isBotAdmin: false,
         sock: createSock().sock,
       });
 
@@ -126,6 +131,38 @@ describe("Pose MCP access", () => {
 
     delete process.env.POSE_MCP_RO;
     expect(await grant(WORKER)).toBeNull();
+  });
+});
+
+describe("RPanel MCP access", () => {
+  const panel = MCP_SERVERS.find((server) => server.id === "rpanel")!;
+  const grant = (isBotAdmin: boolean, chatJid: string) =>
+    panel.resolveAccess({
+      chatJid,
+      senderIds: [isBotAdmin ? OUTSIDER : ADMIN],
+      isBotAdmin,
+      sock: createSock().sock,
+    });
+
+  it("uses the bot role independently of Pose access in DMs and groups", async () => {
+    for (const chat of [OUTSIDER, OTHER_GROUP]) {
+      expect(await grant(true, chat)).toMatchObject({
+        level: "admin",
+        token: "panel-admin",
+      });
+      expect(await grant(false, chat)).toMatchObject({
+        level: "read-only",
+        token: "panel-ro",
+      });
+    }
+  });
+
+  it("disables access when the matching token is missing or blank", async () => {
+    delete process.env.RPANEL_MCP_RO;
+    expect(await grant(false, OTHER_GROUP)).toBeNull();
+    process.env.RPANEL_MCP_RO = "panel-ro";
+    process.env.RPANEL_MCP_ADMIN = "  ";
+    expect(await grant(true, OTHER_GROUP)).toBeNull();
   });
 });
 
@@ -206,7 +243,13 @@ describe("MCP tools", () => {
     sessionKey = "chat:user",
   ) =>
     loadMcpTools(
-      { chatJid: ADMIN, senderIds: [ADMIN], sock: createSock().sock, sessionKey },
+      {
+        chatJid: ADMIN,
+        senderIds: [ADMIN],
+        isBotAdmin: level === "admin",
+        sock: createSock().sock,
+        sessionKey,
+      },
       [
         {
           id: "pose",
