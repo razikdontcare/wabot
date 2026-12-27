@@ -497,22 +497,23 @@ export class AskAICommand extends CommandInterface {
     };
     activeRuns.set(sessionKey, activeRun);
 
-    // Started early and awaited after the status bubble; never rejects.
-    const mcpPromise =
-      jid && sock
-        ? loadMcpTools({
-            chatJid: jid,
-            senderIds: getEffectiveUserIds(user, msg),
-            sock,
-            sessionKey,
-          })
-        : null;
-
     try {
       const activePersonality = userPersonalityPreference || "nexa";
       const isGroupChat = Boolean(jid?.endsWith("@g.us"));
       const userRoles = await getUserRolesConsideringAlt(user, msg);
       const isPrivilegedUser = userRoles.includes("admin");
+      // Start discovery while preparing the prompt and status bubble.
+      const mcpPromise =
+        jid && sock
+          ? loadMcpTools({
+              chatJid: jid,
+              senderIds: getEffectiveUserIds(user, msg),
+              isBotAdmin: isPrivilegedUser,
+              sock,
+              sessionKey,
+            })
+          : null;
+
       const knownUserContextInstruction = this.buildKnownUserContextInstruction(
         userPushName,
         activePersonality,
