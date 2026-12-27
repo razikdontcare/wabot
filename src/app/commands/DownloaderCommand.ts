@@ -5,11 +5,18 @@ import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
   YtDlpWrapper,
+  YtDlpFileResult,
   YtDlpVideoInfo,
   DownloadProgress,
 } from "../../shared/utils/ytdlp.js";
 import extractUrlsFromText from "../../shared/utils/extractUrlsFromText.js";
 import {
+  downloadThreadsVideo,
+  resolveThreadsVideos,
+  ThreadsError,
+} from "../../shared/utils/threads.js";
+import {
+  convertVideoFileToAudioFile,
   prepareWhatsAppAudio,
   prepareWhatsAppVideo,
   WHATSAPP_AUDIO_MIMETYPE,
@@ -29,9 +36,10 @@ export class DownloaderCommand extends CommandInterface {
     name: "downloader",
     aliases: ["dl", "download", "yt", "youtube", "dla", "d", "ytdl"],
     description:
-      "Download video or audio from YouTube, TikTok, Instagram, and other supported platforms.",
+      "Download video or audio from YouTube, TikTok, Instagram, Threads, and other supported platforms.",
     helpText: `*Usage:*
-• ${BotConfig.prefix}dl <url> — Download video or audio from YouTube, TikTok, IG, or other supported platforms.
+• ${BotConfig.prefix}dl <url> — Download video or audio from YouTube, TikTok, IG, Threads, or other supported platforms.
+• ${BotConfig.prefix}dl https://www.threads.com/@user/post/kode — Unduh semua video dari postingan publik Threads.
 • reply pesan lain yang berisi URL dengan ${BotConfig.prefix}dl
 • ${BotConfig.prefix}dl -t mp4 <url> — Download menggunakan preset mp4
 • ${BotConfig.prefix}dl --curl-ua <url> — Gunakan user-agent curl (untuk TikTok jika UA default yt-dlp gagal)
@@ -144,8 +152,6 @@ export class DownloaderCommand extends CommandInterface {
       }
     }
 
-    const isTikTok = url ? this.isTikTokUrl(url) : false;
-
     if (!url) {
       await sock.sendMessage(jid, {
         text: "Silakan masukkan URL yang valid atau balas pesan yang berisi URL.",
@@ -183,8 +189,6 @@ export class DownloaderCommand extends CommandInterface {
       let lastProgressUpdate = 0;
       const progressUpdateInterval = 3000;
       let isUpdating = false;
-
-      let videoInfo: YtDlpVideoInfo | undefined = undefined;
 
       const handleProgress = async (progress: DownloadProgress) => {
         if (
@@ -249,213 +253,237 @@ export class DownloaderCommand extends CommandInterface {
         });
       }
 
-      log.info("Using file-based download");
-      let downloadResult;
-
-      try {
-        videoInfo = await this.ytdl.getVideoInfo(url, {
-          proxy: isTikTok ? process.env.PROXY : undefined,
-          userAgent: isTikTok && useCurlUserAgent ? this.TIKTOK_USER_AGENT : undefined,
-        });
-
-        downloadResult = await this.ytdl.downloadToFile(url, {
-          audioOnly: downloadMode === "audio",
-          useAria2c: false,
-          concurrentFragments: 5,
-          proxy: isTikTok ? process.env.PROXY : undefined,
-          onProgress: handleProgress,
-          videoInfo: videoInfo,
-          userAgent: isTikTok && useCurlUserAgent ? this.TIKTOK_USER_AGENT : undefined,
-          preset: preset || (downloadMode === "video" ? "mp4" : undefined),
-        });
-      } catch (error) {
-        if (isTikTok) {
-          log.warn("yt-dlp failed for TikTok, attempting fallback to TTDL API:", error);
-          downloadResult = await this.downloadFromTtdlFallback(url, downloadMode, progressMessageKey, sock, jid);
-          if (!videoInfo) {
-            videoInfo = downloadResult.metadata;
-          }
-        } else {
-          throw error;
-        }
-      }
-
-      const durationText = this.formatDuration(videoInfo?.duration || 0);
-      const title = videoInfo?.title || "Unknown";
-
-      let fileSize = downloadResult.size ||
-        (videoInfo?.filesize as number) ||
-        (videoInfo?.filesize_approx as number) ||
-        0;
-
-      if (downloadMode === "video" && !sendAsDocument && fileSize <= this.MAX_MEDIA_SIZE_MB * 1024 ** 2) {
-        let prepared;
-        try {
-          prepared = await prepareWhatsAppVideo(downloadResult.filePath);
-        } catch (error) {
-          await downloadResult.cleanup();
-          log.error("Failed to prepare WhatsApp video:", error);
-          this.queueManager.failDownload(downloadId, "Failed to prepare WhatsApp video");
-          await sock.sendMessage(jid, {
-            text: "❌ Video tidak dapat disiapkan untuk WhatsApp.",
-            ...(progressMessageKey ? { edit: progressMessageKey } : {}),
-          });
-          return;
-        }
-        if (prepared) {
-          await downloadResult.cleanup();
-          downloadResult = { ...downloadResult, ...prepared };
-          fileSize = prepared.size;
-        }
-      } else if (downloadMode === "audio" && !sendAsDocument && fileSize <= this.MAX_MEDIA_SIZE_MB * 1024 ** 2) {
-        let prepared;
-        try {
-          prepared = await prepareWhatsAppAudio(downloadResult.filePath);
-        } catch (error) {
-          await downloadResult.cleanup();
-          log.error("Failed to prepare WhatsApp audio:", error);
-          this.queueManager.failDownload(downloadId, "Failed to prepare WhatsApp audio");
-          await sock.sendMessage(jid, {
-            text: "❌ Audio tidak dapat disiapkan untuk WhatsApp.",
-            ...(progressMessageKey ? { edit: progressMessageKey } : {}),
-          });
-          return;
-        }
-        if (prepared) {
-          await downloadResult.cleanup();
-          downloadResult = { ...downloadResult, ...prepared };
-          fileSize = prepared.size;
-        }
-      }
-
-      const fileSizeMB = fileSize / (1024 * 1024);
-
-      if (fileSize > 0 && fileSizeMB > this.MAX_DOCUMENT_SIZE_MB) {
-        await sock.sendMessage(jid, {
-          text: `❌ File terlalu besar (${fileSizeMB.toFixed(1)}MB). Maksimal limit bot adalah ${this.MAX_DOCUMENT_SIZE_MB}MB.`,
-        });
-        await downloadResult.cleanup();
-        return;
-      }
-
-      const normalizedTitle = this.normalizeFilename(title);
-      const fileExtension = downloadMode === "audio" ? "mp3" : "mp4";
-      const fileName = `${normalizedTitle}.${fileExtension}`;
-      const mimeType = downloadMode === "audio" ? "audio/mpeg" : "video/mp4";
-
-      if (fileSizeMB > this.MAX_MEDIA_SIZE_MB) {
-        const entry = registerPublicDownload({
-          filePath: downloadResult.filePath,
-          filename: fileName,
-          size: fileSize,
-          mimeType,
-        });
-        const baseUrl = this.getPublicDownloadBaseUrl();
-        const link = `${baseUrl}/downloads/${entry.token}`;
-        const expiresInSeconds = Math.max(
-          0,
-          Math.floor((entry.expiresAt - Date.now()) / 1000),
+      const deliver = async (result: YtDlpFileResult) => {
+        const sent = await this.sendDownload(
+          result, downloadMode, sendAsDocument, sock, jid, progressMessageKey,
         );
-        const expiresText = this.formatDuration(expiresInSeconds);
+        if (!sent) this.queueManager.failDownload(downloadId, "Media delivery failed");
+        return sent;
+      };
+
+      const videos = await resolveThreadsVideos(url);
+      if (videos) {
+        // Download and send sequentially so carousel parts don't accumulate on disk.
+        for (const video of videos) {
+          let result = await downloadThreadsVideo(
+            video, this.MAX_DOCUMENT_SIZE_MB * 1024 ** 2, handleProgress,
+          );
+          // Inline audio is extracted directly from MP4 by prepareWhatsAppAudio.
+          if (downloadMode === "audio" &&
+            (sendAsDocument || result.size > this.MAX_MEDIA_SIZE_MB * 1024 ** 2)) {
+            const unlinkInput = result.cleanup;
+            try {
+              const audio = await convertVideoFileToAudioFile(result.filePath);
+              result = { ...result, ...audio, filename: `${video.title}.mp3` };
+            } finally {
+              await unlinkInput();
+            }
+          }
+          if (!(await deliver(result))) return;
+        }
+      } else {
+        const isTikTok = this.isTikTokUrl(url);
+        let videoInfo: YtDlpVideoInfo | undefined;
+        let downloadResult;
 
         try {
-          await sock.sendMessage(jid, {
-            text: `📦 File terlalu besar untuk dikirim lewat WhatsApp.\n🔗 Link download: ${link}\n⏳ Berlaku selama ${expiresText}.`,
+          videoInfo = await this.ytdl.getVideoInfo(url, {
+            proxy: isTikTok ? process.env.PROXY : undefined,
+            userAgent: isTikTok && useCurlUserAgent ? this.TIKTOK_USER_AGENT : undefined,
           });
-          if (progressMessageKey) {
-            await sock.sendMessage(jid, {
-              text: `✅ Download selesai!\n📹 *${title}*\n⏱️ Durasi: ${durationText}\n🔗 ${link}`,
-              edit: progressMessageKey,
-            });
-          }
-          return;
+
+          downloadResult = await this.ytdl.downloadToFile(url, {
+            audioOnly: downloadMode === "audio",
+            useAria2c: false,
+            concurrentFragments: 5,
+            proxy: isTikTok ? process.env.PROXY : undefined,
+            onProgress: handleProgress,
+            videoInfo: videoInfo,
+            userAgent: isTikTok && useCurlUserAgent ? this.TIKTOK_USER_AGENT : undefined,
+            preset: preset || (downloadMode === "video" ? "mp4" : undefined),
+          });
         } catch (error) {
-          await removePublicDownload(entry.token);
-          throw error;
-        }
-      }
-
-      const mediaSource: WAMediaUpload = { url: downloadResult.filePath };
-
-      try {
-        if (downloadMode === "audio") {
-          if (sendAsDocument) {
-            const message = buildMediaMessageContent({
-              type: "document",
-              media: mediaSource,
-              mimetype: "audio/mpeg",
-              fileName,
-            });
-            await this.sendWithTimeout(sock, jid, message);
+          if (isTikTok) {
+            log.warn("yt-dlp failed for TikTok, attempting fallback to TTDL API:", error);
+            downloadResult = await this.downloadFromTtdlFallback(url, downloadMode, progressMessageKey, sock, jid);
+            if (!videoInfo) {
+              videoInfo = downloadResult.metadata;
+            }
           } else {
-            const message = buildMediaMessageContent({
-              type: "audio",
-              media: mediaSource,
-              mimetype: WHATSAPP_AUDIO_MIMETYPE,
-            });
-            await this.sendWithTimeout(sock, jid, message);
-          }
-        } else {
-          if (fileSizeMB > 50) {
-            await sock.sendMessage(jid, {
-              text: "Mengirim video besar, mohon tunggu maksimal 5 menit.",
-            });
-          }
-
-          if (sendAsDocument) {
-            const message = buildMediaMessageContent({
-              type: "document",
-              media: mediaSource,
-              mimetype: "video/mp4",
-              fileName,
-            });
-            await this.sendWithTimeout(sock, jid, message);
-          } else {
-            const message = buildMediaMessageContent({
-              type: "video",
-              media: mediaSource,
-              mimetype: "video/mp4",
-            });
-            await this.sendWithTimeout(sock, jid, message);
+            throw error;
           }
         }
-      } catch (error) {
-        if (downloadMode === "audio") {
-          log.error("Failed to send audio:", error);
-          await sock.sendMessage(jid, {
-            text: "Gagal mengirim audio. File mungkin terlalu besar atau koneksi timeout.",
-          });
-        } else {
-          log.error("Failed to send video:", error);
-          if (error instanceof Error && error.message.includes("timeout")) {
-            await sock.sendMessage(jid, {
-              text: "Timeout saat mengirim video. File mungkin terlalu besar.",
-            });
-          } else {
-            await sock.sendMessage(jid, {
-              text: "Gagal mengirim video. File mungkin terlalu besar atau terjadi kesalahan.",
-            });
-          }
-        }
-      } finally {
-        await downloadResult.cleanup();
-      }
-
-      if (progressMessageKey) {
-        await sock.sendMessage(jid, {
-          text: `✅ Download selesai!\n📹 *${title}*\n⏱️ Durasi: ${durationText}`,
-          edit: progressMessageKey,
-        });
+        if (!(await deliver({ ...downloadResult, metadata: videoInfo }))) return;
       }
       this.queueManager.completeDownload(downloadId);
-      return;
     } catch (error) {
       log.error("Download failed:", error);
       const errorMessage = error instanceof Error ? error.message : String(error);
       this.queueManager.failDownload(downloadId, errorMessage);
       await this.handleDownloadError(error, sock, jid);
-      return;
     }
+  }
+
+  private async sendDownload(
+    downloadResult: YtDlpFileResult,
+    downloadMode: "audio" | "video",
+    sendAsDocument: boolean,
+    sock: WebSocketInfo,
+    jid: string,
+    progressMessageKey: proto.IMessageKey | undefined | null,
+  ): Promise<boolean> {
+    const videoInfo = downloadResult.metadata;
+    const durationText = this.formatDuration(videoInfo?.duration || 0);
+    const title = videoInfo?.title || "Unknown";
+
+    let fileSize = downloadResult.size ||
+      (videoInfo?.filesize as number) ||
+      (videoInfo?.filesize_approx as number) ||
+      0;
+
+    if (!sendAsDocument && fileSize <= this.MAX_MEDIA_SIZE_MB * 1024 ** 2) {
+      const isVideo = downloadMode === "video";
+      const prepare = isVideo ? prepareWhatsAppVideo : prepareWhatsAppAudio;
+      let prepared;
+      try {
+        prepared = await prepare(downloadResult.filePath);
+      } catch (error) {
+        await downloadResult.cleanup();
+        log.error(`Failed to prepare WhatsApp ${downloadMode}:`, error);
+        await sock.sendMessage(jid, {
+          text: `❌ ${isVideo ? "Video" : "Audio"} tidak dapat disiapkan untuk WhatsApp.`,
+          ...(progressMessageKey ? { edit: progressMessageKey } : {}),
+        });
+        return false;
+      }
+      if (prepared) {
+        await downloadResult.cleanup();
+        downloadResult = { ...downloadResult, ...prepared };
+        fileSize = prepared.size;
+      }
+    }
+
+    const fileSizeMB = fileSize / (1024 * 1024);
+
+    if (fileSize > 0 && fileSizeMB > this.MAX_DOCUMENT_SIZE_MB) {
+      await downloadResult.cleanup();
+      await sock.sendMessage(jid, {
+        text: `❌ File terlalu besar (${fileSizeMB.toFixed(1)}MB). Maksimal limit bot adalah ${this.MAX_DOCUMENT_SIZE_MB}MB.`,
+      });
+      return false;
+    }
+
+    const normalizedTitle = this.normalizeFilename(title);
+    const fileExtension = downloadMode === "audio" ? "mp3" : "mp4";
+    const fileName = `${normalizedTitle}.${fileExtension}`;
+    const mimeType = downloadMode === "audio" ? "audio/mpeg" : "video/mp4";
+
+    if (fileSizeMB > this.MAX_MEDIA_SIZE_MB) {
+      const entry = registerPublicDownload({
+        filePath: downloadResult.filePath,
+        filename: fileName,
+        size: fileSize,
+        mimeType,
+      });
+      const baseUrl = this.getPublicDownloadBaseUrl();
+      const link = `${baseUrl}/downloads/${entry.token}`;
+      const expiresInSeconds = Math.max(
+        0,
+        Math.floor((entry.expiresAt - Date.now()) / 1000),
+      );
+      const expiresText = this.formatDuration(expiresInSeconds);
+
+      try {
+        await sock.sendMessage(jid, {
+          text: `📦 File terlalu besar untuk dikirim lewat WhatsApp.\n🔗 Link download: ${link}\n⏳ Berlaku selama ${expiresText}.`,
+        });
+        if (progressMessageKey) {
+          await sock.sendMessage(jid, {
+            text: `✅ Download selesai!\n📹 *${title}*\n⏱️ Durasi: ${durationText}\n🔗 ${link}`,
+            edit: progressMessageKey,
+          });
+        }
+        return true;
+      } catch (error) {
+        await removePublicDownload(entry.token);
+        throw error;
+      }
+    }
+
+    const mediaSource: WAMediaUpload = { url: downloadResult.filePath };
+
+    try {
+      if (downloadMode === "audio") {
+        if (sendAsDocument) {
+          const message = buildMediaMessageContent({
+            type: "document",
+            media: mediaSource,
+            mimetype: "audio/mpeg",
+            fileName,
+          });
+          await this.sendWithTimeout(sock, jid, message);
+        } else {
+          const message = buildMediaMessageContent({
+            type: "audio",
+            media: mediaSource,
+            mimetype: WHATSAPP_AUDIO_MIMETYPE,
+          });
+          await this.sendWithTimeout(sock, jid, message);
+        }
+      } else {
+        if (fileSizeMB > 50) {
+          await sock.sendMessage(jid, {
+            text: "Mengirim video besar, mohon tunggu maksimal 5 menit.",
+          });
+        }
+
+        if (sendAsDocument) {
+          const message = buildMediaMessageContent({
+            type: "document",
+            media: mediaSource,
+            mimetype: "video/mp4",
+            fileName,
+          });
+          await this.sendWithTimeout(sock, jid, message);
+        } else {
+          const message = buildMediaMessageContent({
+            type: "video",
+            media: mediaSource,
+            mimetype: "video/mp4",
+          });
+          await this.sendWithTimeout(sock, jid, message);
+        }
+      }
+    } catch (error) {
+      if (downloadMode === "audio") {
+        log.error("Failed to send audio:", error);
+        await sock.sendMessage(jid, {
+          text: "Gagal mengirim audio. File mungkin terlalu besar atau koneksi timeout.",
+        });
+      } else {
+        log.error("Failed to send video:", error);
+        if (error instanceof Error && error.message.includes("timeout")) {
+          await sock.sendMessage(jid, {
+            text: "Timeout saat mengirim video. File mungkin terlalu besar.",
+          });
+        } else {
+          await sock.sendMessage(jid, {
+            text: "Gagal mengirim video. File mungkin terlalu besar atau terjadi kesalahan.",
+          });
+        }
+      }
+      return false;
+    } finally {
+      await downloadResult.cleanup();
+    }
+
+    if (progressMessageKey) {
+      await sock.sendMessage(jid, {
+        text: `✅ Download selesai!\n📹 *${title}*\n⏱️ Durasi: ${durationText}`,
+        edit: progressMessageKey,
+      });
+    }
+    return true;
   }
 
   private createProgressBar(percent: number): string {
@@ -543,7 +571,9 @@ export class DownloaderCommand extends CommandInterface {
   ): Promise<void> {
     const errorMessage = error instanceof Error ? error.message : String(error);
 
-    if (errorMessage.includes("timeout")) {
+    if (error instanceof ThreadsError) {
+      await sock.sendMessage(jid, { text: `❌ ${error.message}` });
+    } else if (errorMessage.includes("timeout")) {
       await sock.sendMessage(jid, {
         text: "⏰ Timeout saat mengunduh. Coba lagi atau gunakan URL yang berbeda.",
       });
