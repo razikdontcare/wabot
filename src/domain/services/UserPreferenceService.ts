@@ -18,6 +18,7 @@ export interface UserPreference {
   customAliases?: Record<string, string>;
   aiModelPreference?: AIModelKey;
   aiPersonalityPreference?: AIPersonality;
+  nexaIgnoreUntil?: Date;
   stickerAuthor?: string;
   stickerPack?: string;
   traits?: Record<string, string>; // User profile traits graph

@@ -74,6 +74,7 @@ import {
   AI_PERSONALITIES,
   getKnownUsersForPersonality,
   loadPersonalityPrompt,
+  resolveAIPersonality,
   type AIPersonality,
 } from "../../shared/utils/promptLoader.js";
 import type { Logger } from "pino";
@@ -95,6 +96,7 @@ interface AICompletionResult {
   text: string;
   /** Texts that were actually delivered to the chat during this turn. */
   sentTexts: string[];
+  nexaBreakMinutes?: number;
 }
 
 interface ActiveAIRun {
@@ -109,10 +111,20 @@ const DEEP_RESEARCH_TIMEOUT_MS = 180_000;
 const STREAM_EDIT_INTERVAL_MS = 2_000;
 const MAX_WHATSAPP_CHUNK_CHARS = 3_500;
 const SILENT_STATUS_TOOLS = new Set([
+  "nexa_ngambek",
   "send_message",
   "send_media",
   "tool_search",
 ]);
+
+function rollNexaBreakMinutes(mood: "kesal" | "sakit_hati"): number {
+  const { chance, min, max } =
+    mood === "sakit_hati"
+      ? { chance: 0.8, min: 31, max: 180 }
+      : { chance: 0.35, min: 5, max: 30 };
+  if (Math.random() >= chance) return 0;
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
 
 const TOOL_EMOJIS: Record<string, string> = {
   update_profile_trait: "👤",
@@ -263,6 +275,24 @@ export class AskAICommand extends CommandInterface {
       }
     }
 
+    // Read the sender's mood before downloading media, steering or saving history.
+    const preferences = await this.getUserPreferenceService()
+      .then((service) => service.get(user))
+      .catch((error) => {
+        log.error("Failed to load AI preferences:", error);
+        return null;
+      });
+    const userPersonalityPreference = resolveAIPersonality(
+      preferences?.aiPersonalityPreference,
+    );
+    if (
+      (userPersonalityPreference || "nexa") === "nexa" &&
+      preferences?.nexaIgnoreUntil &&
+      preferences.nexaIgnoreUntil.getTime() > Date.now()
+    ) {
+      return;
+    }
+
     let quotedText = "";
     let prompt = filteredArgs.join(" ").trim();
     const userPushName = msg.pushName;
@@ -387,24 +417,12 @@ export class AskAICommand extends CommandInterface {
         }
       }
 
-      const userModelPreference = await this.getUserModelPreference(user);
-      const userPersonalityPreference =
-        await this.getUserPersonalityPreference(user);
-
-      let profileGraphContext = "";
-      try {
-        const preferenceService = await this.getUserPreferenceService();
-        const traits = await preferenceService.getProfileGraph(user);
-        const entries = Object.entries(traits);
-        if (entries.length > 0) {
-          profileGraphContext = entries
-            .map(([key, value]) => `- ${key}: ${value}`)
-            .join("\n");
-          log.info(`Loaded user profile graph with ${entries.length} trait(s).`);
-        }
-      } catch (error) {
-        log.error("Failed to load user profile graph:", error);
-      }
+      const userModelPreference = resolveAIModelKey(
+        preferences?.aiModelPreference,
+      );
+      const profileGraphContext = Object.entries(preferences?.traits || {})
+        .map(([key, value]) => `- ${key}: ${value}`)
+        .join("\n");
 
       const completion = await this.getAICompletion(
         history,
@@ -431,6 +449,18 @@ export class AskAICommand extends CommandInterface {
           : completion.text;
 
       if (assistantReply.trim()) {
+        if (completion.nexaBreakMinutes) {
+          const until = new Date(
+            Date.now() + completion.nexaBreakMinutes * 60_000,
+          );
+          try {
+            const service = await this.getUserPreferenceService();
+            await service.set(user, { nexaIgnoreUntil: until });
+          } catch (error) {
+            log.error("Failed to save Nexa's break:", error);
+          }
+        }
+
         await this.conversationService.addMessage(
           sessionKey,
           "assistant",
@@ -640,6 +670,8 @@ You have identified a research-heavy request. Follow these steps for maximum acc
         });
       }
 
+      // Reuse the same decision across tool retries and model fallback for this turn.
+      let nexaBreakMinutes: number | undefined;
       // Build toolset with toolSearch + deferLoading so casual prompts stay lightweight
       const buildTools = (activeRoute: typeof route): ToolSet => {
         const tools: ToolSet = {
@@ -1019,6 +1051,21 @@ You have identified a research-heavy request. Follow these steps for maximum acc
               }
             : {}),
         };
+        if (activePersonality === "nexa") {
+          tools.nexa_ngambek = createTool({
+            description:
+              "Decide whether Nexa needs space after this sender personally upsets her. Only for genuine provocation.",
+            inputSchema: z.object({
+              mood: z.enum(["kesal", "sakit_hati"]),
+            }),
+            execute: async ({ mood }) => {
+              nexaBreakMinutes ??= rollNexaBreakMinutes(mood);
+              return nexaBreakMinutes
+                ? "Tell the sender briefly you need space, then end this turn."
+                : "Set a boundary gently and continue chatting.";
+            },
+          });
+        }
         return tools;
       };
 
@@ -1250,6 +1297,7 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       return {
         text: finalText,
         sentTexts,
+        nexaBreakMinutes,
       };
     } catch (error) {
       if (activeRun.cancelled) {

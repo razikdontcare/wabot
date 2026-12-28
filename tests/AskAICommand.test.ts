@@ -1,4 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as userRoles from "../src/shared/utils/userRoles.js";
+import * as mcp from "../src/infrastructure/mcp/McpToolService.js";
+import { AIConversationService } from "../src/domain/services/AIConversationService.js";
+import { AIResponseService } from "../src/domain/services/AIResponseService.js";
+import type { UserPreference } from "../src/domain/services/UserPreferenceService.js";
 import {
   AskAICommand,
   clearActiveAIRunsForTests,
@@ -15,6 +20,18 @@ describe("AskAICommand UX & Streaming", () => {
 
   beforeEach(() => {
     process.env.SUMOPOD_API_KEY = "test-sumopod-key";
+    spyOn(userRoles, "getUserRolesConsideringAlt").mockResolvedValue([]);
+    spyOn(mcp, "loadMcpTools").mockResolvedValue({ tools: {}, instructions: "" });
+    spyOn(AIConversationService, "getInstance").mockReturnValue({
+      addMessage: mock(async () => {}),
+      getConversationContext: async () => ({
+        messages: [{ role: "user", content: "nexa" }],
+      }),
+    } as unknown as AIConversationService);
+    spyOn(AIResponseService, "getInstance").mockReturnValue({
+      getGroupResponses: async () => [],
+      saveResponse: async () => {},
+    } as unknown as AIResponseService);
     command = new AskAICommand();
     let seq = 0;
     mockSock = {
@@ -24,10 +41,94 @@ describe("AskAICommand UX & Streaming", () => {
   });
 
   afterEach(() => {
+    mock.restore();
     clearActiveAIRunsForTests();
     clearTrackedAIMessagesForTests();
     if (originalSumopodKey === undefined) delete process.env.SUMOPOD_API_KEY;
     else process.env.SUMOPOD_API_KEY = originalSumopodKey;
+  });
+
+  it("lets Nexa take a timed break from one sender across chats, then resume", async () => {
+    const users = new Map<string, UserPreference>();
+    const set = mock(async (user: string, data: Partial<UserPreference>) => {
+      users.set(user, { user, ...data });
+    });
+    Object.assign(command, {
+      userPreferenceService: { get: async (user: string) => users.get(user), set },
+    });
+    const random = spyOn(Math, "random").mockReturnValue(0);
+    const answer = mock(async (tools: any) => {
+      if (users.size === 0) {
+        await tools.nexa_ngambek.execute({ mood: "kesal" });
+        await tools.nexa_ngambek.execute({ mood: "sakit_hati" });
+        return { text: "aku mau sendiri dulu" };
+      }
+      return { text: "hai" };
+    });
+    mock.module("../src/app/agents/AskAgent.js", () => ({
+      createAskAgent: (_route: unknown, _prompt: string, tools: unknown) => ({
+        generate: () => answer(tools),
+      }),
+    }));
+    const chat = (user: string, jid: string) =>
+      command.handleCommand(["nexa"], jid, user, mockSock, {} as any, { key: {} });
+    const start = Date.now();
+    await chat("a", "group@g.us");
+    const until = users.get("a")!.nexaIgnoreUntil!.getTime();
+    expect(until - start).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(until - Date.now()).toBeLessThanOrEqual(5 * 60_000);
+    random.mockRestore();
+
+    mockSock.sendMessage.mockClear();
+    const history = AIConversationService.getInstance().addMessage;
+    await chat("a", "group@g.us");
+    await chat("a", "a@s.whatsapp.net");
+    expect(mockSock.sendMessage).not.toHaveBeenCalled();
+    expect(history).toHaveBeenCalledTimes(2);
+    expect(answer).toHaveBeenCalledTimes(1);
+    await chat("b", "group@g.us");
+    expect(answer).toHaveBeenCalledTimes(2);
+    spyOn(Date, "now").mockReturnValue(until);
+    await chat("a", "group@g.us");
+    expect(answer).toHaveBeenCalledTimes(3);
+    expect(set).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets Nexa stay in the conversation and keeps the mood tool private to Nexa", async () => {
+    spyOn(Math, "random").mockReturnValue(0.6);
+    const decisions: string[] = [];
+    mock.module("../src/app/agents/AskAgent.js", () => ({
+      createAskAgent: (_route: unknown, _prompt: string, tools: any) => ({
+        generate: async () => {
+          const moodTool = tools.nexa_ngambek;
+          if (moodTool) {
+            const mood = decisions.length ? "sakit_hati" : "kesal";
+            decisions.push(await moodTool.execute({ mood }));
+            decisions.push(await moodTool.execute({ mood: "sakit_hati" }));
+          }
+          return { text: "udah ya" };
+        },
+      }),
+    }));
+    const ask = (personality: string) =>
+      command.getAICompletion(
+        [{ role: "user", content: "iseng" }],
+        "user@s.whatsapp.net",
+        "Test",
+        "",
+        "user@s.whatsapp.net",
+        mockSock,
+        { key: {} },
+        null,
+        null,
+        personality,
+      );
+    expect((await ask("nexa")).nexaBreakMinutes).toBe(0);
+    expect(decisions[0]).toEqual(decisions[1]);
+    expect(decisions).toHaveLength(2);
+    expect((await ask("nexa")).nexaBreakMinutes).toBe(121);
+    expect((await ask("luna")).nexaBreakMinutes).toBeUndefined();
+    expect(decisions).toHaveLength(4);
   });
 
   it("sends typing presence, reaction, thinking bubble, work tool status, and edits final reply in place", async () => {
