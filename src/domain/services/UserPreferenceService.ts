@@ -49,6 +49,14 @@ export class UserPreferenceService {
     await this.collection.updateOne({ user }, { $set: data }, { upsert: true });
   }
 
+  async clearNexaBreak(user: string, until: Date): Promise<void> {
+    // A late reply must not cancel a newer break started in another chat.
+    await this.collection.updateOne(
+      { user, nexaIgnoreUntil: until },
+      { $unset: { nexaIgnoreUntil: "" } },
+    );
+  }
+
   async getProfileGraph(user: string): Promise<Record<string, string>> {
     const preference = await this.get(user);
     return preference?.traits || {};

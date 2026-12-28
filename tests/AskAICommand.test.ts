@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as ai from "ai";
 import * as userRoles from "../src/shared/utils/userRoles.js";
 import * as mcp from "../src/infrastructure/mcp/McpToolService.js";
 import { AIConversationService } from "../src/domain/services/AIConversationService.js";
@@ -49,6 +50,8 @@ describe("AskAICommand UX & Streaming", () => {
   });
 
   it("lets Nexa take a timed break from one sender across chats, then resume", async () => {
+    const judge = spyOn(ai, "generateText")
+      .mockResolvedValue({ output: { intent: "none" } } as any);
     const users = new Map<string, UserPreference>();
     const set = mock(async (user: string, data: Partial<UserPreference>) => {
       users.set(user, { user, ...data });
@@ -83,6 +86,7 @@ describe("AskAICommand UX & Streaming", () => {
     const history = AIConversationService.getInstance().addMessage;
     await chat("a", "group@g.us");
     await chat("a", "a@s.whatsapp.net");
+    expect(judge).toHaveBeenCalledTimes(2);
     expect(mockSock.sendMessage).not.toHaveBeenCalled();
     expect(history).toHaveBeenCalledTimes(2);
     expect(answer).toHaveBeenCalledTimes(1);
@@ -91,7 +95,123 @@ describe("AskAICommand UX & Streaming", () => {
     spyOn(Date, "now").mockReturnValue(until);
     await chat("a", "group@g.us");
     expect(answer).toHaveBeenCalledTimes(3);
+    expect(judge).toHaveBeenCalledTimes(2);
     expect(set).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["tadi aku kelewatan, harusnya aku berhenti pas kamu bilang cukup", "apology", 0.55],
+    ["kursi sebelahku masih kosong, teh favoritmu udah siap 🥹", "coaxing", 0.35],
+    ["aku salah tadi. boleh kita mulai dari awal?", "both", 0.75],
+  ] as const)("assesses '%s' in context before ending a break", async (text, intent, chance) => {
+    const context = spyOn(AIConversationService.getInstance(), "getConversationContext")
+      .mockResolvedValue({
+        summary: "Nexa lagi kesal karena terus digoda.",
+        messages: [
+          { role: "user", content: "masih mau aku isengin?", timestamp: 1 },
+          { role: "assistant", content: "cukup deh aku mau sendiri dulu", timestamp: 2 },
+        ],
+      });
+    const judge = spyOn(ai, "generateText")
+      .mockResolvedValueOnce({ output: { intent } } as any)
+      .mockResolvedValueOnce({ output: { intent: "none" } } as any)
+      .mockResolvedValueOnce({ output: { intent } } as any);
+    const until = new Date(Date.now() + 60_000);
+    const preference: UserPreference = { user: "a", nexaIgnoreUntil: until };
+    const clearNexaBreak = mock(async () => {
+      delete preference.nexaIgnoreUntil;
+    });
+    Object.assign(command, {
+      userPreferenceService: { get: async () => preference, clearNexaBreak },
+    });
+    const agent = mock((_route: unknown, _prompt: string, _tools: unknown) => ({
+      generate: async () => ({ text: "ya udah, aku luluh dikit 🥺" }),
+    }));
+    mock.module("../src/app/agents/AskAgent.js", () => ({ createAskAgent: agent }));
+    const chat = (message: string) =>
+      command.handleCommand(
+        message.split(" "), "a@s.whatsapp.net", "a", mockSock, {} as any,
+        { key: {}, message: { extendedTextMessage: {
+          text: message,
+          contextInfo: { quotedMessage: { conversation: "maaf, yuk baikan" } },
+        } } },
+      );
+
+    const random = spyOn(Math, "random").mockReturnValue(chance);
+    await chat(text);
+    expect(context).toHaveBeenCalledWith("a@s.whatsapp.net:a");
+    const assessment = JSON.parse(judge.mock.calls[0][0].prompt as string);
+    expect(assessment.message).toBe(text);
+    expect(assessment.quote).toBe("maaf, yuk baikan");
+    expect(assessment.history).toEqual([
+      { role: "user", content: "masih mau aku isengin?" },
+      { role: "assistant", content: "cukup deh aku mau sendiri dulu" },
+    ]);
+    expect(assessment.summary).toContain("terus digoda");
+    expect(preference.nexaIgnoreUntil).toBe(until);
+    expect(clearNexaBreak).not.toHaveBeenCalled();
+    expect(mockSock.sendMessage).not.toHaveBeenCalled();
+
+    random.mockReturnValue(chance - 0.01);
+    await chat("maaf ya, ternyata kamu baperan banget wkwk");
+    expect(agent).not.toHaveBeenCalled();
+    await chat(text);
+    expect(clearNexaBreak).toHaveBeenCalledWith("a", until);
+    expect(agent.mock.calls[0][1]).toContain("make peace");
+    expect(agent.mock.calls[0][2]).not.toHaveProperty("nexa_ngambek");
+    await chat("hai");
+    expect(judge).toHaveBeenCalledTimes(3);
+    expect(agent).toHaveBeenCalledTimes(2);
+    expect(agent.mock.calls[1][2]).toHaveProperty("nexa_ngambek");
+    expect(clearNexaBreak).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays silent without saving messages if the assessment fails or only a quote is present", async () => {
+    const until = new Date(Date.now() + 60_000);
+    const clearNexaBreak = mock(async () => {});
+    Object.assign(command, {
+      userPreferenceService: {
+        get: async () => ({ user: "a", nexaIgnoreUntil: until }),
+        clearNexaBreak,
+      },
+    });
+    const judge = spyOn(ai, "generateText").mockRejectedValue(new Error("timeout"));
+    const chat = (args: string[]) =>
+      command.handleCommand(args, "group@g.us", "a", mockSock, {} as any, {
+        key: {},
+        message: { extendedTextMessage: {
+          contextInfo: { quotedMessage: { conversation: "maafin aku" } },
+        } },
+      });
+    await chat([]);
+    expect(judge).not.toHaveBeenCalled();
+    await chat(["aku", "salah"]);
+    expect(judge).toHaveBeenCalledTimes(1);
+    expect(mockSock.sendMessage).not.toHaveBeenCalled();
+    expect(AIConversationService.getInstance().addMessage).not.toHaveBeenCalled();
+    expect(clearNexaBreak).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original break if only an error message was sent", async () => {
+    spyOn(ai, "generateText").mockResolvedValue({ output: { intent: "apology" } } as any);
+    const until = new Date(Date.now() + 60_000);
+    const clearNexaBreak = mock(async () => {});
+    Object.assign(command, {
+      userPreferenceService: {
+        get: async () => ({ user: "a", nexaIgnoreUntil: until }),
+        clearNexaBreak,
+      },
+    });
+    spyOn(Math, "random").mockReturnValue(0);
+    const completion = spyOn(command, "getAICompletion").mockResolvedValue({
+      text: "",
+      sentTexts: ["Terjadi kesalahan"],
+    });
+    await command.handleCommand(
+      ["maaf"], "a@s.whatsapp.net", "a", mockSock, {} as any, { key: {} },
+    );
+    expect(completion).toHaveBeenCalledTimes(1);
+    expect(clearNexaBreak).not.toHaveBeenCalled();
   });
 
   it("lets Nexa stay in the conversation and keeps the mood tool private to Nexa", async () => {
