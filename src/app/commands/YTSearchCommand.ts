@@ -9,6 +9,7 @@ import {
     WHATSAPP_AUDIO_MIMETYPE,
 } from '../../shared/utils/ffmpeg.js';
 import {buildMediaMessageContent} from '../../shared/utils/mediaHelper.js';
+import {sendListMessage} from '../../shared/utils/interactiveHelper.js';
 
 export class YTSearchCommand extends CommandInterface {
     static commandInfo: CommandInfo = {
@@ -184,9 +185,32 @@ export class YTSearchCommand extends CommandInterface {
             // Simpan hasil ke session agar bisa diakses user untuk download
             await sessionService.setSession(jid, user, 'ytsearch', {videos});
 
-            text += `Gunakan kembali perintah dengan nomor urutan (misal: 1 atau 2 audio) untuk download video/audio.`;
+            text += `Gunakan kembali perintah dengan nomor urutan (misal: 1 atau 2 audio) untuk download video/audio, atau tap menu di bawah.`;
 
-            await sock.sendMessage(jid, {text});
+            await sendListMessage(sock, jid, {
+                body: text,
+                footer: 'Tap untuk langsung mengunduh',
+                buttonText: 'Pilih Video / Audio',
+                sections: [
+                    {
+                        title: '🎬 Unduh Video',
+                        rows: videos.map((video, index) => ({
+                            id: `cmd:yts ${index + 1}`,
+                            title: `${index + 1}. ${video.title}`,
+                            description: `${video.timestamp} • ${video.author.name}`,
+                        })),
+                    },
+                    {
+                        title: '🎵 Unduh Audio',
+                        rows: videos.map((video, index) => ({
+                            id: `cmd:yts ${index + 1} audio`,
+                            title: `${index + 1}. ${video.title}`,
+                            description: `${video.timestamp} • ${video.author.name}`,
+                        })),
+                    },
+                ],
+                fallbackText: text,
+            });
         } catch (error) {
             console.error('Error during YouTube search:', error);
             await sock.sendMessage(jid, {

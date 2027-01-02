@@ -4,6 +4,11 @@ import { log } from "../../infrastructure/config/config.js";
 
 const CHEAPSHARK_API = "https://www.cheapshark.com/api/1.0";
 const FALLBACK_USD_IDR = 16200;
+export const GAME_DEALS_USER_AGENT = "WhatsAppFunBot/1.0 (+https://razik.id)";
+const DEFAULT_REQUEST_HEADERS = {
+  "User-Agent": GAME_DEALS_USER_AGENT,
+  Accept: "application/json",
+};
 
 export interface GameDealItem {
   dealId: string;
@@ -45,7 +50,7 @@ async function getStoreMap(): Promise<Map<string, string>> {
 
   const { data } = await axios.get<RawCheapSharkStore[]>(
     `${CHEAPSHARK_API}/stores`,
-    { timeout: 10000 },
+    { timeout: 10000, headers: DEFAULT_REQUEST_HEADERS },
   );
   const map = new Map<string, string>();
   for (const store of data) {
@@ -62,7 +67,7 @@ export async function getUsdToIdrRate(): Promise<number> {
   try {
     const { data } = await axios.get<{ rates?: { IDR?: number } }>(
       "https://open.er-api.com/v6/latest/USD",
-      { timeout: 8000 },
+      { timeout: 8000, headers: DEFAULT_REQUEST_HEADERS },
     );
     const rate = data?.rates?.IDR;
     if (typeof rate === "number" && rate > 1000) {
@@ -107,7 +112,7 @@ export async function searchGameDeals(
 
   const { data } = await axios.get<RawCheapSharkDeal[]>(
     `${CHEAPSHARK_API}/deals`,
-    { params, timeout: 12000 },
+    { params, timeout: 12000, headers: DEFAULT_REQUEST_HEADERS },
   );
 
   const deals: GameDealItem[] = (Array.isArray(data) ? data : [])
