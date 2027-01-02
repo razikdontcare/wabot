@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import axios from "axios";
 import sharp from "sharp";
 import { loadBuiltinCommands } from "../src/shared/utils/commandLoader.js";
 import {
@@ -30,7 +31,11 @@ import {
   getShakemapUrl,
   type BmkgGempaEntry,
 } from "../src/domain/services/GempaService.js";
-import { formatGameDealsMessage } from "../src/domain/services/GameDealsService.js";
+import {
+  formatGameDealsMessage,
+  GAME_DEALS_USER_AGENT,
+  searchGameDeals,
+} from "../src/domain/services/GameDealsService.js";
 import {
   daysBetweenIsoDates,
   formatHolidayResponse,
@@ -351,6 +356,44 @@ describe("Info, Media & TLDR helpers", () => {
     expect(msg).toContain("Cyberpunk 2077");
     expect(msg).toContain("-67%");
     expect(msg).toContain("Rp");
+  });
+
+  test("searchGameDeals sends descriptive User-Agent header to CheapShark", async () => {
+    const calls: Array<{ url: string; userAgent?: string }> = [];
+    const spy = spyOn(axios, "get").mockImplementation(async (url, config) => {
+      const headers = (config?.headers ?? {}) as Record<string, string>;
+      calls.push({ url: String(url), userAgent: headers["User-Agent"] });
+      if (String(url).includes("/stores")) {
+        return { data: [{ storeID: "1", storeName: "Steam", isActive: 1 }] } as never;
+      }
+      if (String(url).includes("open.er-api.com")) {
+        return { data: { rates: { IDR: 16200 } } } as never;
+      }
+      return {
+        data: [
+          {
+            dealID: "d1",
+            title: "Portal 2",
+            storeID: "1",
+            salePrice: "1.99",
+            normalPrice: "9.99",
+            savings: "80",
+          },
+        ],
+      } as never;
+    });
+
+    try {
+      const result = await searchGameDeals("portal", 1);
+      expect(result.deals).toHaveLength(1);
+      expect(result.deals[0]?.storeName).toBe("Steam");
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      for (const call of calls) {
+        expect(call.userAgent).toBe(GAME_DEALS_USER_AGENT);
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test("formats Indonesian holidays with accurate countdown", () => {

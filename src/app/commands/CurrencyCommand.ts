@@ -3,6 +3,10 @@ import { CommandInfo, CommandInterface } from "../handlers/CommandInterface.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import { createFetchClient } from "../../shared/utils/fetchClient.js";
+import { BotConfig } from "../../infrastructure/config/config.js";
+import { sendInteractiveForm } from "../../shared/utils/interactiveHelper.js";
+import { registerPendingForm } from "../handlers/interactiveRouter.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 
 const MBG_IDR_RATE = 373600000000; // Rp 373,6 Miliar
 
@@ -35,9 +39,72 @@ export class CurrencyCommand extends CommandInterface {
     sessionService: SessionService,
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
-    if (args.length === 0 || args[0] === "help") {
+    if (args[0] === "help") {
       await sock.sendMessage(jid, {
         text: CurrencyCommand.commandInfo.helpText || "",
+      });
+      return;
+    }
+
+    if (args.length === 0 || args[0]?.toLowerCase() === "form") {
+      registerPendingForm({
+        kind: "kurs_convert",
+        jid,
+        userIds: getEffectiveUserIds(user, msg),
+      });
+      await sendInteractiveForm(sock, jid, {
+        title: "💱 Konversi Mata Uang",
+        body: "Pilih mata uang asal, tujuan, dan jumlah yang ingin dikonversi:",
+        footer: `${BotConfig.name} Kurs`,
+        fallbackText: CurrencyCommand.commandInfo.helpText || "",
+        form: {
+          button: "Buka Form Kurs",
+          steps: [
+            {
+              type: "choice",
+              id: "from",
+              label: "Dari mata uang",
+              default: "USD",
+              allowCustomAnswer: true,
+              options: [
+                { id: "USD", title: "USD (Dolar AS)" },
+                { id: "IDR", title: "IDR (Rupiah)" },
+                { id: "JPY", title: "JPY (Yen Jepang)" },
+                { id: "EUR", title: "EUR (Euro)" },
+                { id: "SGD", title: "SGD (Dolar Singapura)" },
+                { id: "MYR", title: "MYR (Ringgit Malaysia)" },
+                { id: "MBG", title: "MBG (Easter egg)" },
+              ],
+            },
+            {
+              type: "choice",
+              id: "to",
+              label: "Ke mata uang",
+              default: "IDR",
+              allowCustomAnswer: true,
+              options: [
+                { id: "IDR", title: "IDR (Rupiah)" },
+                { id: "USD", title: "USD (Dolar AS)" },
+                { id: "JPY", title: "JPY (Yen Jepang)" },
+                { id: "EUR", title: "EUR (Euro)" },
+                { id: "SGD", title: "SGD (Dolar Singapura)" },
+                { id: "MBG", title: "MBG (Easter egg)" },
+              ],
+            },
+            {
+              type: "text",
+              label: "Nominal",
+              fields: [
+                {
+                  id: "amount",
+                  label: "Jumlah (contoh: 50, 100k, 2jt)",
+                  required: true,
+                  default: "1",
+                },
+              ],
+            },
+          ],
+        },
       });
       return;
     }

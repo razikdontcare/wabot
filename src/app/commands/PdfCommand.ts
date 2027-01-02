@@ -10,6 +10,7 @@ import { SessionService } from "../../domain/services/SessionService.js";
 import { PDFDocument } from "pdf-lib";
 import sharp from "sharp";
 import { buildMediaMessageContent } from "../../shared/utils/mediaHelper.js";
+import { sendReplyButtons } from "../../shared/utils/interactiveHelper.js";
 
 interface PdfSession {
   images: Buffer[];
@@ -222,8 +223,14 @@ export class PdfCommand extends CommandInterface {
 
       await sessionService.setSession(jid, user, "pdf", pdfSession);
 
-      await sock.sendMessage(jid, {
-        text: `${config.emoji.success} Gambar ke-${pdfSession.images.length} ditambahkan! 📸\n\n*Progress:* ${pdfSession.images.length}/${this.MAX_IMAGES} gambar\n*Size:* ${(pdfSession.totalSize / 1024 / 1024).toFixed(2)}MB / 50MB\n\nKirim gambar lagi atau ketik *${config.prefix}pdf done* untuk selesai!`,
+      const body = `${config.emoji.success} Gambar ke-${pdfSession.images.length} ditambahkan! 📸\n\n*Progress:* ${pdfSession.images.length}/${this.MAX_IMAGES} gambar\n*Size:* ${(pdfSession.totalSize / 1024 / 1024).toFixed(2)}MB / 50MB\n\nKirim gambar lagi atau ketik *${config.prefix}pdf done* untuk selesai!`;
+      await sendReplyButtons(sock, jid, {
+        body,
+        buttons: [
+          { id: "cmd:pdf done", text: "✅ Buat PDF" },
+          { id: "cmd:pdf status", text: "📊 Status" },
+          { id: "cmd:pdf cancel", text: "🗑️ Batal" },
+        ],
       });
     } catch (error) {
       log.error("Error adding image to PDF session:", error);
@@ -321,8 +328,14 @@ export class PdfCommand extends CommandInterface {
 
       await sessionService.setSession(jid, user, "pdf", pdfSession);
 
-      await sock.sendMessage(jid, {
-        text: `${config.emoji.success} Gambar ke-${pdfSession.images.length} ditambahkan! 📸\n\n*Progress:* ${pdfSession.images.length}/${this.MAX_IMAGES} gambar\n*Size:* ${(pdfSession.totalSize / 1024 / 1024).toFixed(2)}MB / 50MB\n\nKirim/tambah gambar lagi atau ketik *${config.prefix}pdf done* untuk selesai!`,
+      const body = `${config.emoji.success} Gambar ke-${pdfSession.images.length} ditambahkan! 📸\n\n*Progress:* ${pdfSession.images.length}/${this.MAX_IMAGES} gambar\n*Size:* ${(pdfSession.totalSize / 1024 / 1024).toFixed(2)}MB / 50MB\n\nKirim/tambah gambar lagi atau ketik *${config.prefix}pdf done* untuk selesai!`;
+      await sendReplyButtons(sock, jid, {
+        body,
+        buttons: [
+          { id: "cmd:pdf done", text: "✅ Buat PDF" },
+          { id: "cmd:pdf status", text: "📊 Status" },
+          { id: "cmd:pdf cancel", text: "🗑️ Batal" },
+        ],
       });
     } catch (error) {
       log.error("Error adding quoted image to PDF session:", error);
@@ -357,8 +370,14 @@ export class PdfCommand extends CommandInterface {
 
     await sessionService.setSession(jid, user, "pdf", pdfSession);
 
-    await sock.sendMessage(jid, {
-      text: `${config.emoji.success} Sesi PDF dimulai! 📄✨\n\n*Langkah selanjutnya:*\n1️⃣ Kirim gambar-gambar yang mau digabung (max ${this.MAX_IMAGES})\n2️⃣ Atau reply gambar yang sudah ada dengan *${config.prefix}pdf add*\n3️⃣ Ketik *${config.prefix}pdf done* kalau udah selesai\n\n*Info:*\n• Lihat status: *${config.prefix}pdf status*\n• Batalkan: *${config.prefix}pdf cancel*`,
+    const body = `${config.emoji.success} Sesi PDF dimulai! 📄✨\n\n*Langkah selanjutnya:*\n1️⃣ Kirim gambar-gambar yang mau digabung (max ${this.MAX_IMAGES})\n2️⃣ Atau reply gambar yang sudah ada dengan *${config.prefix}pdf add*\n3️⃣ Ketik *${config.prefix}pdf done* kalau udah selesai\n\n*Info:*\n• Lihat status: *${config.prefix}pdf status*\n• Batalkan: *${config.prefix}pdf cancel*`;
+    await sendReplyButtons(sock, jid, {
+      body,
+      buttons: [
+        { id: "cmd:pdf done", text: "✅ Buat PDF" },
+        { id: "cmd:pdf status", text: "📊 Status" },
+        { id: "cmd:pdf cancel", text: "🗑️ Batal" },
+      ],
     });
   }
 
@@ -474,8 +493,13 @@ export class PdfCommand extends CommandInterface {
 
     const pdfSession = session.data as PdfSession;
 
-    await sock.sendMessage(jid, {
-      text: `📊 *Status Sesi PDF*\n\n*Gambar:* ${pdfSession.images.length}/${this.MAX_IMAGES}\n*Total Size:* ${(pdfSession.totalSize / 1024 / 1024).toFixed(2)}MB / 50MB\n\n*Next:*\n• Kirim gambar lagi\n• *${config.prefix}pdf done* untuk selesai\n• *${config.prefix}pdf cancel* untuk batalkan`,
+    const body = `📊 *Status Sesi PDF*\n\n*Gambar:* ${pdfSession.images.length}/${this.MAX_IMAGES}\n*Total Size:* ${(pdfSession.totalSize / 1024 / 1024).toFixed(2)}MB / 50MB\n\n*Next:*\n• Kirim gambar lagi\n• *${config.prefix}pdf done* untuk selesai\n• *${config.prefix}pdf cancel* untuk batalkan`;
+    await sendReplyButtons(sock, jid, {
+      body,
+      buttons: [
+        { id: "cmd:pdf done", text: "✅ Buat PDF" },
+        { id: "cmd:pdf cancel", text: "🗑️ Batal" },
+      ],
     });
   }
 

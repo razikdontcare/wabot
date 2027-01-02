@@ -18,7 +18,63 @@ import {
   getUserRolesConsideringAlt,
   isAdminConsideringAlt,
 } from "../../shared/utils/userRoles.js";
-import { sendListMessage } from "../../shared/utils/interactiveHelper.js";
+import { sendListMessage, sendReplyButtons } from "../../shared/utils/interactiveHelper.js";
+
+export const HELP_QUICK_ACTIONS: Record<
+  string,
+  Array<{ id: string; text: string }>
+> = {
+  diskon: [
+    { id: "cmd:diskon", text: "▶️ Jalankan !diskon" },
+    { id: "cmd:diskon --text", text: "📝 Mode Teks" },
+  ],
+  gempa: [
+    { id: "cmd:gempa", text: "▶️ Gempa Terbaru" },
+    { id: "cmd:gempa jarak", text: "📍 Cek Jarak" },
+    { id: "cmd:gempa dirasakan", text: "🫨 Dirasakan" },
+  ],
+  libur: [{ id: "cmd:libur", text: "▶️ Jalankan !libur" }],
+  tix: [
+    { id: "cmd:tix form", text: "📝 Form Cari Film" },
+    { id: "cmd:tix dekat", text: "📍 Bioskop Terdekat" },
+  ],
+  remind: [
+    { id: "cmd:remind form", text: "📝 Buat Reminder" },
+    { id: "cmd:remind list", text: "📋 Daftar Reminder" },
+  ],
+  rpg: [
+    { id: "cmd:rpg form", text: "📝 Setup Karakter" },
+    { id: "cmd:rpg mulai", text: "⚔️ Mulai" },
+    { id: "cmd:rpg status", text: "📊 Status" },
+  ],
+  rps: [
+    { id: "cmd:rps start ai", text: "🤖 Main vs AI" },
+    { id: "cmd:rps start multiplayer", text: "👥 Multiplayer" },
+  ],
+  hangman: [{ id: "cmd:hangman start", text: "▶️ Mulai Hangman" }],
+  stickerpack: [
+    { id: "cmd:stickerpack status", text: "📊 Status Pack" },
+    { id: "cmd:stickerpack create", text: "📦 Buat Pack" },
+  ],
+  pdf: [
+    { id: "cmd:pdf start", text: "📄 Mulai Sesi PDF" },
+    { id: "cmd:pdf status", text: "📊 Status PDF" },
+  ],
+  downloader: [{ id: "cmd:dl form", text: "📝 Form Download" }],
+  cekresi: [{ id: "cmd:cekresi form", text: "📝 Form Cek Resi" }],
+  kurs: [{ id: "cmd:kurs form", text: "📝 Form Kurs" }],
+  freegames: [
+    { id: "cmd:freegames status", text: "📊 Status" },
+    { id: "cmd:freegames now", text: "🎁 Cek Sekarang" },
+  ],
+  poll: [{ id: "cmd:poll tix", text: "🎬 Poll Film TIX" }],
+  saham: [
+    { id: "cmd:saham IHSG 1m", text: "📈 IHSG 1M" },
+    { id: "cmd:saham BBCA 1m", text: "🏦 BBCA 1M" },
+    { id: "cmd:saham BTC 1m", text: "🪙 BTC 1M" },
+  ],
+  wordcloud: [{ id: "cmd:wordcloud", text: "☁️ Buat WordCloud" }],
+};
 import { proto } from "baileys";
 import os from "os";
 import { getCommandRegistry } from "../../infrastructure/config/commandRegistry.js";
@@ -736,6 +792,19 @@ export class CommandHandler {
 
     if (commandInfo.helpText) {
       helpText += commandInfo.helpText;
+    }
+
+    const quickActions = !commandInfo.disabled
+      ? HELP_QUICK_ACTIONS[commandInfo.name]
+      : undefined;
+    if (quickActions && quickActions.length > 0) {
+      await sendReplyButtons(sock, jid, {
+        body: helpText,
+        footer: "Aksi cepat • Tap tombol di bawah",
+        buttons: quickActions,
+        fallbackText: helpText,
+      });
+      return;
     }
 
     await sock.sendMessage(jid, { text: helpText });

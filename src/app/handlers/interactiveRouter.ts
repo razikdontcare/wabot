@@ -10,15 +10,28 @@ import type { CommandHandler } from "./CommandHandler.js";
 
 const MCP_TOKEN_TTL_SECONDS = 10 * 60;
 const FORM_CONTEXT_TTL_SECONDS = 10 * 60;
+const DL_TOKEN_TTL_SECONDS = 10 * 60;
 const MAX_CMD_LENGTH = 512;
 
-export type InteractiveFormKind = "rpg_setup" | "remind_create" | "tix_search";
+export type InteractiveFormKind =
+  | "rpg_setup"
+  | "remind_create"
+  | "tix_search"
+  | "dl_request"
+  | "cekresi_track"
+  | "kurs_convert";
 
 interface PendingMcpApproval {
   sessionKey: string;
   jid: string;
   userIds: string[];
   toolNames: string[];
+}
+
+interface PendingDownloadChoice {
+  jid: string;
+  userIds: string[];
+  url: string;
 }
 
 interface PendingFormContext {
@@ -29,6 +42,12 @@ interface PendingFormContext {
 
 const mcpApprovals = new NodeCache({
   stdTTL: MCP_TOKEN_TTL_SECONDS,
+  checkperiod: 60,
+  useClones: false,
+});
+
+const pendingDownloadUrls = new NodeCache({
+  stdTTL: DL_TOKEN_TTL_SECONDS,
   checkperiod: 60,
   useClones: false,
 });
@@ -95,8 +114,26 @@ export function clearPendingFormsForUser(jid: string, userIds: string[]): void {
   }
 }
 
+export function registerPendingDownloadUrl(input: {
+  jid: string;
+  userIds: string[];
+  url: string;
+}): string {
+  const token = randomBytes(8).toString("hex");
+  const normalizedIds = Array.from(
+    new Set(input.userIds.map(normalizeId).filter(Boolean)),
+  );
+  pendingDownloadUrls.set(token, {
+    jid: input.jid,
+    userIds: normalizedIds,
+    url: input.url.trim(),
+  } satisfies PendingDownloadChoice);
+  return token;
+}
+
 export function clearInteractiveRouterStateForTests(): void {
   mcpApprovals.flushAll();
+  pendingDownloadUrls.flushAll();
   pendingForms.flushAll();
 }
 
@@ -151,6 +188,33 @@ export function buildCommandFromFormAnswers(
         return `tix bioskop @${citySlug}`;
       }
       return `tix film @${citySlug}${dateArg} --now`;
+    }
+    case "dl_request": {
+      const url = firstString(answers.url);
+      if (!/^https?:\/\/\S+$/i.test(url)) return null;
+      const mode = firstString(answers.mode).toLowerCase() || "video";
+      const extra = firstString(answers.extra).toLowerCase();
+      const flags: string[] = [];
+      if (mode === "audio") flags.push("audio");
+      else if (mode === "doc_video") flags.push("--doc");
+      else if (mode === "doc_audio") flags.push("audio", "--doc");
+      if (extra === "curl_ua") flags.push("--curl-ua");
+      return ["dl", ...flags, url].join(" ");
+    }
+    case "cekresi_track": {
+      const courier = (firstString(answers.courier) || "spx")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, "");
+      const resi = firstString(answers.resi).replace(/\s+/g, "");
+      if (!courier || !resi) return null;
+      return `cekresi ${courier} ${resi}`;
+    }
+    case "kurs_convert": {
+      const from = firstString(answers.from).replace(/\s+/g, "").toUpperCase();
+      const to = firstString(answers.to).replace(/\s+/g, "").toUpperCase();
+      const amount = (firstString(answers.amount) || "1").replace(/\s+/g, "");
+      if (!from || !to) return null;
+      return `kurs ${amount} ${from} ${to}`;
     }
   }
 }
@@ -225,6 +289,39 @@ export async function handleInteractiveResponse(
 
       await commandHandler.handleCommand(
         `${config.prefix}ai Ya, saya setujui eksekusi aksi yang tertunda.`,
+        jid,
+        user,
+        sock,
+        msg,
+      );
+      return true;
+    }
+
+    // 3. Single-use, owner+chat bound downloader format picker buttons
+    if (rawId.startsWith("dl:")) {
+      const parts = rawId.split(":");
+      const token = parts[1]?.trim() ?? "";
+      const mode = parts[2]?.trim().toLowerCase() ?? "";
+      if (!["video", "audio", "doc"].includes(mode)) {
+        return true;
+      }
+      const entry = pendingDownloadUrls.get<PendingDownloadChoice>(token);
+      if (!entry) {
+        await sock.sendMessage(jid, {
+          text: `${config.emoji.error} Pilihan unduhan sudah kedaluwarsa atau sudah dipakai. Kirim ulang link dengan *${config.prefix}dl pick <url>*.`,
+        });
+        return true;
+      }
+      if (entry.jid !== jid || !isAuthorizedUser(entry.userIds, senderIds)) {
+        await sock.sendMessage(jid, {
+          text: `${config.emoji.error} Hanya pengguna yang mengirim link ini yang dapat memilih format unduhan.`,
+        });
+        return true;
+      }
+      pendingDownloadUrls.del(token);
+      const flags = mode === "audio" ? "audio " : mode === "doc" ? "--doc " : "";
+      await commandHandler.handleCommand(
+        `${config.prefix}dl ${flags}${entry.url}`,
         jid,
         user,
         sock,

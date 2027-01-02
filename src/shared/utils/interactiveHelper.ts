@@ -7,6 +7,7 @@ import {
   type MiscMessageGenerationOptions,
   type NativeFlowButton,
   type proto,
+  type WAMediaUpload,
   type WAMessage,
 } from "baileys";
 import { log } from "../../infrastructure/config/config.js";
@@ -54,6 +55,7 @@ export interface SendReplyButtonsOptions {
   body: string;
   footer?: string;
   title?: string;
+  image?: WAMediaUpload;
   buttons: ReplyButtonInput[];
   mentions?: string[];
   fallbackText?: string;
@@ -168,6 +170,7 @@ async function sendWithTextFallback(
   fallbackText: string,
   quoted?: WAMessage,
   mentions?: string[],
+  fallbackImage?: WAMediaUpload,
 ): Promise<WAMessage | undefined> {
   const options: MiscMessageGenerationOptions | undefined = quoted
     ? { quoted }
@@ -176,17 +179,20 @@ async function sendWithTextFallback(
     return await sock.sendMessage(jid, payload, options);
   } catch (error) {
     log.warn(
-      `Interactive message send failed in ${jid}; falling back to plain text:`,
+      `Interactive message send failed in ${jid}; falling back to ${fallbackImage ? "image+caption" : "plain text"}:`,
       error instanceof Error ? error.message : String(error),
     );
-    return sock.sendMessage(
-      jid,
-      {
-        text: fallbackText,
-        ...(mentions && mentions.length > 0 ? { mentions } : {}),
-      },
-      options,
-    );
+    const fallbackContent: AnyMessageContent = fallbackImage
+      ? {
+          image: fallbackImage,
+          caption: fallbackText,
+          ...(mentions && mentions.length > 0 ? { mentions } : {}),
+        }
+      : {
+          text: fallbackText,
+          ...(mentions && mentions.length > 0 ? { mentions } : {}),
+        };
+    return sock.sendMessage(jid, fallbackContent, options);
   }
 }
 
@@ -205,23 +211,38 @@ export async function sendReplyButtons(
     }));
 
   if (safeButtons.length === 0) {
+    const content: AnyMessageContent = options.image
+      ? {
+          image: options.image,
+          caption: fallback,
+          ...(options.mentions && options.mentions.length > 0
+            ? { mentions: options.mentions }
+            : {}),
+        }
+      : {
+          text: fallback,
+          ...(options.mentions && options.mentions.length > 0
+            ? { mentions: options.mentions }
+            : {}),
+        };
     return sock.sendMessage(
       jid,
-      {
-        text: fallback,
-        ...(options.mentions && options.mentions.length > 0
-          ? { mentions: options.mentions }
-          : {}),
-      },
+      content,
       options.quoted ? { quoted: options.quoted } : undefined,
     );
   }
+
+  const header = options.image
+    ? { image: options.image }
+    : options.title
+      ? { title: options.title }
+      : undefined;
 
   const payload: AnyMessageContent = {
     replyButtons: {
       body: options.body,
       ...(options.footer ? { footer: options.footer } : {}),
-      ...(options.title ? { header: { title: options.title } } : {}),
+      ...(header ? { header } : {}),
       buttons: safeButtons,
     },
     ...(options.mentions && options.mentions.length > 0
@@ -236,6 +257,7 @@ export async function sendReplyButtons(
     fallback,
     options.quoted,
     options.mentions,
+    options.image,
   );
 }
 

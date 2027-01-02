@@ -4,6 +4,9 @@ import { BotConfig } from "../../infrastructure/config/config.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import { createFetchClient } from "../../shared/utils/fetchClient.js";
+import { sendInteractiveForm } from "../../shared/utils/interactiveHelper.js";
+import { registerPendingForm } from "../handlers/interactiveRouter.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 
 export interface APIResponse<T> {
   success: boolean;
@@ -98,6 +101,47 @@ export class CekResiCommand extends CommandInterface {
     sessionService: SessionService,
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
+    if (args.length === 0 || args[0]?.toLowerCase() === "form") {
+      registerPendingForm({
+        kind: "cekresi_track",
+        jid,
+        userIds: getEffectiveUserIds(user, msg),
+      });
+      await sendInteractiveForm(sock, jid, {
+        title: "📦 Lacak Paket (Cek Resi)",
+        body: "Pilih kurir dan masukkan nomor resi lewat form di bawah:",
+        footer: `${BotConfig.name} CekResi`,
+        fallbackText: `Gunakan: *${BotConfig.prefix}cekresi <kurir> <nomor_resi>*\nContoh: *${BotConfig.prefix}cekresi spx SPXID123456789*`,
+        form: {
+          button: "Isi Form Cek Resi",
+          steps: [
+            {
+              type: "choice",
+              id: "courier",
+              label: "Pilih kurir",
+              default: "spx",
+              allowCustomAnswer: true,
+              options: [
+                { id: "spx", title: "Shopee Express (SPX)" },
+              ],
+            },
+            {
+              type: "text",
+              label: "Nomor resi",
+              fields: [
+                {
+                  id: "resi",
+                  label: "Masukkan nomor resi (tanpa spasi)",
+                  required: true,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      return;
+    }
+
     if (args.length < 2) {
       await sock.sendMessage(jid, {
         text: `❌ *Format salah!*\n\nGunakan: *${BotConfig.prefix}cekresi <kurir> <nomor_resi>*\n\nKurir yang didukung: spx/shopee\n\nContoh: ${BotConfig.prefix}cekresi spx SPXID123456789`,

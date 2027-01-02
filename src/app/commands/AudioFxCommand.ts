@@ -1,4 +1,5 @@
 import { proto } from "baileys";
+import NodeCache from "node-cache";
 import { spawn } from "child_process";
 import { promises as fs } from "fs";
 import { tmpdir } from "os";
@@ -12,7 +13,10 @@ import {
   buildMediaMessageContent,
   DEFAULT_MAX_MEDIA_BYTES,
   downloadMediaFromMessageOrQuote,
+  getContextInfo,
 } from "../../shared/utils/mediaHelper.js";
+import { sendListMessage } from "../../shared/utils/interactiveHelper.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 import {
   WHATSAPP_AUDIO_FFMPEG_FLAGS,
   WHATSAPP_AUDIO_MIMETYPE,
@@ -62,6 +66,77 @@ export const AUDIO_FX_PRESETS: Record<
 };
 
 export const AUDIO_FX_NAMES = Object.keys(AUDIO_FX_PRESETS);
+
+const PENDING_AUDIO_TTL_SECONDS = 5 * 60;
+const pendingAudioSources = new NodeCache({
+  stdTTL: PENDING_AUDIO_TTL_SECONDS,
+  checkperiod: 60,
+  useClones: false,
+});
+
+function normalizeUserKey(id: string): string {
+  return id.replace(/:[^@]+@/, "@").toLowerCase();
+}
+
+function audioCacheKey(jid: string, userId: string): string {
+  return `${jid}:${normalizeUserKey(userId)}`;
+}
+
+export function rememberPendingAudioSource(
+  jid: string,
+  userIds: string[],
+  sourceMsg: proto.IWebMessageInfo,
+): void {
+  const normalizedIds = Array.from(
+    new Set(userIds.map(normalizeUserKey).filter(Boolean)),
+  );
+  for (const id of normalizedIds) {
+    pendingAudioSources.set(audioCacheKey(jid, id), {
+      sourceMsg,
+      ownerIds: normalizedIds,
+    });
+  }
+}
+
+export function takePendingAudioSource(
+  jid: string,
+  userIds: string[],
+): proto.IWebMessageInfo | null {
+  for (const id of userIds) {
+    const hit = pendingAudioSources.get<{
+      sourceMsg: proto.IWebMessageInfo;
+      ownerIds: string[];
+    }>(audioCacheKey(jid, id));
+    if (hit) {
+      for (const ownerId of hit.ownerIds) {
+        pendingAudioSources.del(audioCacheKey(jid, ownerId));
+      }
+      return hit.sourceMsg;
+    }
+  }
+  return null;
+}
+
+export function clearPendingAudioSourcesForTests(): void {
+  pendingAudioSources.flushAll();
+}
+
+function messageHasAudioOrVideo(msg: proto.IWebMessageInfo): boolean {
+  const direct = msg.message;
+  if (direct?.audioMessage || direct?.videoMessage) return true;
+  const ctx = getContextInfo(msg);
+  const quoted = ctx?.quotedMessage;
+  return Boolean(
+    quoted?.audioMessage ||
+      quoted?.videoMessage ||
+      quoted?.ephemeralMessage?.message?.audioMessage ||
+      quoted?.ephemeralMessage?.message?.videoMessage ||
+      quoted?.viewOnceMessage?.message?.audioMessage ||
+      quoted?.viewOnceMessage?.message?.videoMessage ||
+      quoted?.viewOnceMessageV2?.message?.audioMessage ||
+      quoted?.viewOnceMessageV2?.message?.videoMessage,
+  );
+}
 
 export async function applyAudioEffectToFile(
   inputBuffer: Buffer,
@@ -159,15 +234,43 @@ Reply audio -> ${BotConfig.prefix}audiofx slowed --file`,
   async handleCommand(
     args: string[],
     jid: string,
-    _user: string,
+    user: string,
     sock: WebSocketInfo,
     _sessionService: SessionService,
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
-    void _user;
     void _sessionService;
 
-    if (args.length === 0 || args[0]?.toLowerCase() === "help" || args[0]?.toLowerCase() === "list") {
+    if (args[0]?.toLowerCase() === "help" || args[0]?.toLowerCase() === "list") {
+      await sock.sendMessage(jid, {
+        text: AudioFxCommand.commandInfo.helpText || "",
+      });
+      return;
+    }
+
+    if (args.length === 0) {
+      if (messageHasAudioOrVideo(msg)) {
+        rememberPendingAudioSource(jid, getEffectiveUserIds(user, msg), msg);
+        await sendListMessage(sock, jid, {
+          title: "🎛️ Pilih Efek Audio",
+          body: "Audio/video terdeteksi! Pilih efek suara dari daftar di bawah:\n_Menu berlaku 5 menit._",
+          footer: `${BotConfig.name} AudioFX`,
+          buttonText: "Pilih Efek Audio",
+          sections: [
+            {
+              title: "Daftar Efek",
+              rows: AUDIO_FX_NAMES.map((key) => ({
+                id: `cmd:audiofx ${key}`,
+                title: key,
+                description: AUDIO_FX_PRESETS[key].description,
+              })),
+            },
+          ],
+          fallbackText: AudioFxCommand.commandInfo.helpText || "",
+        });
+        return;
+      }
+
       await sock.sendMessage(jid, {
         text: AudioFxCommand.commandInfo.helpText || "",
       });
@@ -197,13 +300,28 @@ Reply audio -> ${BotConfig.prefix}audiofx slowed --file`,
     }
 
     try {
-      const media = await downloadMediaFromMessageOrQuote(
+      let media = await downloadMediaFromMessageOrQuote(
         msg,
         jid,
         sock,
         ["audio", "video"],
         DEFAULT_MAX_MEDIA_BYTES,
       );
+      if (!media) {
+        const pendingSource = takePendingAudioSource(
+          jid,
+          getEffectiveUserIds(user, msg),
+        );
+        if (pendingSource) {
+          media = await downloadMediaFromMessageOrQuote(
+            pendingSource,
+            jid,
+            sock,
+            ["audio", "video"],
+            DEFAULT_MAX_MEDIA_BYTES,
+          );
+        }
+      }
       if (!media) {
         await sock.sendMessage(jid, {
           text: `${BotConfig.emoji.error} Reply ke audio, voice note, atau video dengan *${BotConfig.prefix}audiofx ${presetKey}*!`,

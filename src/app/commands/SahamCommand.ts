@@ -10,6 +10,23 @@ import {
   renderStockChartPng,
   StockRangeKey,
 } from "../../domain/services/FinanceService.js";
+import { sendReplyButtons } from "../../shared/utils/interactiveHelper.js";
+
+const RANGE_BUTTON_ORDER: StockRangeKey[] = ["1w", "1m", "3m", "1y"];
+
+export function buildSahamRangeButtons(
+  ticker: string,
+  activeRange: StockRangeKey,
+  marketHint?: "id" | "us",
+): Array<{ id: string; text: string }> {
+  const flag = marketHint === "id" ? " --id" : marketHint === "us" ? " --us" : "";
+  return RANGE_BUTTON_ORDER.filter((r) => r !== activeRange)
+    .slice(0, 3)
+    .map((r) => ({
+      id: `cmd:saham ${ticker} ${r}${flag}`,
+      text: `📊 ${r.toUpperCase()}`,
+    }));
+}
 
 export class SahamCommand extends CommandInterface {
   static commandInfo: CommandInfo = {
@@ -85,9 +102,12 @@ ${BotConfig.prefix}saham BTC 1m`,
         Promise.resolve(formatStockSummary(series)),
       ]);
 
-      await sock.sendMessage(jid, {
+      await sendReplyButtons(sock, jid, {
         image: chartPng,
-        caption,
+        body: caption,
+        footer: "Ganti rentang grafik",
+        buttons: buildSahamRangeButtons(ticker.toUpperCase(), rangeKey, marketHint),
+        fallbackText: caption,
       });
     } catch (error) {
       log.error("Error in !saham command:", error);

@@ -30,6 +30,16 @@ import {
   DownloadQueueManager,
   startDownloadQueueCleanup,
 } from "../../shared/utils/downloadQueue.js";
+import {
+  sendInteractiveForm,
+  sendOfferCard,
+  sendReplyButtons,
+} from "../../shared/utils/interactiveHelper.js";
+import {
+  registerPendingDownloadUrl,
+  registerPendingForm,
+} from "../handlers/interactiveRouter.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 
 export class DownloaderCommand extends CommandInterface {
   static commandInfo: CommandInfo = {
@@ -39,6 +49,8 @@ export class DownloaderCommand extends CommandInterface {
       "Download video or audio from YouTube, TikTok, Instagram, Threads, and other supported platforms.",
     helpText: `*Usage:*
 • ${BotConfig.prefix}dl <url> — Download video or audio from YouTube, TikTok, IG, Threads, or other supported platforms.
+• ${BotConfig.prefix}dl form — Buka form interaktif untuk memilih URL & format unduhan.
+• ${BotConfig.prefix}dl pick <url> — Tampilkan tombol pilihan format (Video / Audio / Dokumen).
 • ${BotConfig.prefix}dl https://www.threads.com/@user/post/kode — Unduh semua video dari postingan publik Threads.
 • reply pesan lain yang berisi URL dengan ${BotConfig.prefix}dl
 • ${BotConfig.prefix}dl -t mp4 <url> — Download menggunakan preset mp4
@@ -80,6 +92,40 @@ export class DownloaderCommand extends CommandInterface {
     if (args.length > 0 && args[0] === "help") {
       await sock.sendMessage(jid, {
         text: `Usage: ${DownloaderCommand.commandInfo.helpText}`,
+      });
+      return;
+    }
+
+    const firstLower = args[0]?.toLowerCase();
+    if (firstLower === "form") {
+      await this.sendDownloadForm(jid, user, sock, msg);
+      return;
+    }
+
+    if (firstLower === "pick") {
+      const pickUrl =
+        extractUrlsFromText(args.slice(1).join(" "))[0] ||
+        this.extractQuotedUrl(msg);
+      if (!pickUrl) {
+        await sock.sendMessage(jid, {
+          text: `Silakan masukkan URL yang valid. Contoh: *${BotConfig.prefix}dl pick https://vt.tiktok.com/...*`,
+        });
+        return;
+      }
+      const token = registerPendingDownloadUrl({
+        jid,
+        userIds: getEffectiveUserIds(user, msg),
+        url: pickUrl,
+      });
+      await sendReplyButtons(sock, jid, {
+        title: "📥 Pilih Format Unduhan",
+        body: `Link terdeteksi:\n${pickUrl}\n\nPilih format yang diinginkan:`,
+        footer: "Berlaku 10 menit • 1x pakai",
+        buttons: [
+          { id: `dl:${token}:video`, text: "🎬 Video" },
+          { id: `dl:${token}:audio`, text: "🎵 Audio" },
+          { id: `dl:${token}:doc`, text: "📄 Dokumen" },
+        ],
       });
       return;
     }
@@ -153,6 +199,10 @@ export class DownloaderCommand extends CommandInterface {
     }
 
     if (!url) {
+      if (args.length === 0) {
+        await this.sendDownloadForm(jid, user, sock, msg);
+        return;
+      }
       await sock.sendMessage(jid, {
         text: "Silakan masukkan URL yang valid atau balas pesan yang berisi URL.",
       });
@@ -394,8 +444,17 @@ export class DownloaderCommand extends CommandInterface {
       const expiresText = this.formatDuration(expiresInSeconds);
 
       try {
-        await sock.sendMessage(jid, {
-          text: `📦 File terlalu besar untuk dikirim lewat WhatsApp.\n🔗 Link download: ${link}\n⏳ Berlaku selama ${expiresText}.`,
+        const fallbackBody = `📦 File terlalu besar untuk dikirim lewat WhatsApp.\n🔗 Link download: ${link}\n⏳ Berlaku selama ${expiresText}.`;
+        await sendOfferCard(sock, jid, {
+          offerTitle: `Unduh ${title.slice(0, 40)}`,
+          body: fallbackBody,
+          footer: `Ukuran ${fileSizeMB.toFixed(1)} MB • Berlaku ${expiresText}`,
+          copyCode: link,
+          copyText: "Salin Link",
+          url: link,
+          urlText: "Unduh File",
+          expiresAt: entry.expiresAt,
+          fallbackText: fallbackBody,
         });
         if (progressMessageKey) {
           await sock.sendMessage(jid, {
@@ -543,6 +602,78 @@ export class DownloaderCommand extends CommandInterface {
     if (secs > 0 || parts.length === 0) parts.push(`${secs} detik`);
 
     return parts.join(" ");
+  }
+
+  private extractQuotedUrl(msg: proto.IWebMessageInfo): string | null {
+    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const quotedText =
+      quoted?.conversation ||
+      quoted?.extendedTextMessage?.text ||
+      quoted?.imageMessage?.caption ||
+      "";
+    return quotedText ? extractUrlsFromText(quotedText)[0] || null : null;
+  }
+
+  private async sendDownloadForm(
+    jid: string,
+    user: string,
+    sock: WebSocketInfo,
+    msg: proto.IWebMessageInfo,
+  ): Promise<void> {
+    registerPendingForm({
+      kind: "dl_request",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+    });
+
+    await sendInteractiveForm(sock, jid, {
+      title: "📥 Downloader Media",
+      body: "Tempel URL YouTube/TikTok/IG/Threads lalu pilih format unduhan:",
+      footer: `${BotConfig.name} Downloader`,
+      fallbackText:
+        `Gunakan perintah manual:\n` +
+        `• *${BotConfig.prefix}dl <url>* (video)\n` +
+        `• *${BotConfig.prefix}dl audio <url>* (audio)\n` +
+        `• *${BotConfig.prefix}dl pick <url>* (pilih via tombol)`,
+      form: {
+        button: "Buka Form Download",
+        steps: [
+          {
+            type: "text",
+            label: "Link media",
+            fields: [
+              {
+                id: "url",
+                label: "URL (http/https)",
+                required: true,
+              },
+            ],
+          },
+          {
+            type: "choice",
+            id: "mode",
+            label: "Pilih format",
+            default: "video",
+            options: [
+              { id: "video", title: "🎬 Video (MP4)" },
+              { id: "audio", title: "🎵 Audio (OGG/Opus)" },
+              { id: "doc_video", title: "📄 Video sebagai Dokumen" },
+              { id: "doc_audio", title: "📄 Audio sebagai Dokumen (MP3)" },
+            ],
+          },
+          {
+            type: "pills",
+            id: "extra",
+            label: "Opsi TikTok (opsional)",
+            default: "default",
+            options: [
+              { id: "default", title: "Normal" },
+              { id: "curl_ua", title: "Mode curl-ua" },
+            ],
+          },
+        ],
+      },
+    });
   }
 
   private getPublicDownloadBaseUrl(): string {

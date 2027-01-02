@@ -7,6 +7,7 @@ import {randomBytes} from 'crypto';
 import {proto} from 'baileys';
 import {GameLeaderboardService} from '../../domain/services/GameLeaderboardService.js';
 import {getMongoClient} from '../../infrastructure/config/mongo.js';
+import {sendReplyButtons} from '../../shared/utils/interactiveHelper.js';
 
 const MAX_ATTEMPTS = 6;
 const MASK_CHAR = '#';
@@ -242,15 +243,23 @@ export class HangmanGame extends CommandInterface {
         // This ensures we can find it when users join by ID
         await sessionService.setSession(jid, gameId, 'hangman', newSessionData);
 
-        await sock.sendMessage(jid, {
-            text: `🎮 Game Hangman Multiplayer Dimulai! (ID: *${gameId}*)\n\nKata (${
-                newSessionData.word.length
-            } huruf): ${newSessionData.maskedWord}\nKesempatan: ${'❤️'.repeat(
-                MAX_ATTEMPTS
-            )}\nHint: ${definition}\n\nPemain: ${this.formatPlayerList(newSessionData)}\n\nTebak huruf dengan: ${
-                BotConfig.prefix
-            }hangman [huruf]\nBergabung dengan: ${BotConfig.prefix}hangman join ${gameId}`,
+        const startBody = `🎮 Game Hangman Multiplayer Dimulai! (ID: *${gameId}*)\n\nKata (${
+            newSessionData.word.length
+        } huruf): ${newSessionData.maskedWord}\nKesempatan: ${'❤️'.repeat(
+            MAX_ATTEMPTS
+        )}\nHint: ${definition}\n\nPemain: ${this.formatPlayerList(newSessionData)}\n\nTebak huruf dengan: ${
+            BotConfig.prefix
+        }hangman [huruf]\nBergabung dengan: ${BotConfig.prefix}hangman join ${gameId}`;
+        await sendReplyButtons(sock, jid, {
+            body: startBody,
+            footer: `Game ID: ${gameId}`,
             mentions: [user],
+            buttons: [
+                {id: `cmd:hangman join ${gameId}`, text: '🤝 Gabung'},
+                {id: `cmd:hangman status ${gameId}`, text: '📊 Status'},
+                {id: `cmd:hangman stop ${gameId}`, text: '🛑 Stop'},
+            ],
+            fallbackText: startBody,
         });
     }
 
@@ -611,19 +620,27 @@ export class HangmanGame extends CommandInterface {
         // Remove duplicates just in case host is also in players list
         const uniqueMentions = Array.from(new Set(mentions));
 
-        await sock.sendMessage(jid, {
-            text: [
-                `🎮 HANGMAN MULTIPLAYER (ID: *${gameId}*)`,
-                `\nKata: ${gameData.maskedWord}`,
-                `Kesempatan tersisa: ${'❤️'.repeat(gameData.attemptsLeft)} (${gameData.attemptsLeft})`,
-                `Huruf ditebak: ${gameData.guessedLetters.join(', ')}`,
-                `Hint: ${gameData.hint}`,
-                `\n👥 PEMAIN & SKOR:`,
-                this.formatScoreboard(gameData),
-                `Host: ${this.formatUserMention(gameData.hostUser)}`,
-                `\nTebak: ${BotConfig.prefix}hangman [huruf] atau ${BotConfig.prefix}hangman guess ${gameId} [huruf]`,
-            ].join('\n'),
+        const statusBody = [
+            `🎮 HANGMAN MULTIPLAYER (ID: *${gameId}*)`,
+            `\nKata: ${gameData.maskedWord}`,
+            `Kesempatan tersisa: ${'❤️'.repeat(gameData.attemptsLeft)} (${gameData.attemptsLeft})`,
+            `Huruf ditebak: ${gameData.guessedLetters.join(', ')}`,
+            `Hint: ${gameData.hint}`,
+            `\n👥 PEMAIN & SKOR:`,
+            this.formatScoreboard(gameData),
+            `Host: ${this.formatUserMention(gameData.hostUser)}`,
+            `\nTebak: ${BotConfig.prefix}hangman [huruf] atau ${BotConfig.prefix}hangman guess ${gameId} [huruf]`,
+        ].join('\n');
+        await sendReplyButtons(sock, jid, {
+            body: statusBody,
+            footer: `Game ID: ${gameId}`,
             mentions: uniqueMentions,
+            buttons: [
+                {id: `cmd:hangman join ${gameId}`, text: '🤝 Gabung'},
+                {id: `cmd:hangman leave ${gameId}`, text: '🚪 Keluar'},
+                {id: `cmd:hangman stop ${gameId}`, text: '🛑 Stop'},
+            ],
+            fallbackText: statusBody,
         });
     }
 
