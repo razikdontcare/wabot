@@ -532,15 +532,10 @@ export async function handleInteractiveResponse(
     }
 
     let targetJid = jid;
-    if (
-      formKind === "rpg_setup" &&
-      commandBody.startsWith("rpg mulai party") &&
-      !jid.endsWith("@g.us") &&
-      effectiveOriginJid.endsWith("@g.us")
-    ) {
+    if (!jid.endsWith("@g.us") && effectiveOriginJid.endsWith("@g.us")) {
       targetJid = effectiveOriginJid;
       await sock.sendMessage(jid, {
-        text: "✅ Setup Party RPG diterima, memproses di grup...",
+        text: "✅ Form diterima, memproses dan mengirim hasil di grup...",
       });
     }
 
