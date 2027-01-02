@@ -383,9 +383,10 @@ describe("Features B & D: Interactive helpers, router, forms, and offer cards", 
     ).toBe(true);
     expect(handled[0]).toEqual({
       text: expect.stringContaining("dl https://vt.tiktok.com/YSJWj6EqLe/"),
-      jid: "owner@s.whatsapp.net",
+      jid: "group1@g.us",
       bypassCooldown: true,
     });
+    expect((sent[0] as { text: string }).text).toContain("memproses dan mengirim hasil di grup");
 
     // Another group member can still submit the same group form (msg:<id> kept for TTL)
     const memberReply = {
@@ -419,7 +420,8 @@ describe("Features B & D: Interactive helpers, router, forms, and offer cards", 
       ),
     ).toBe(true);
     expect(handled[1]?.text.endsWith("dl audio --curl-ua https://vt.tiktok.com/second/")).toBe(true);
-    expect(handled[1]?.jid).toBe("member2@s.whatsapp.net");
+    expect(handled[1]?.jid).toBe("group1@g.us");
+    expect((sent[1] as { text: string }).text).toContain("memproses dan mengirim hasil di grup");
 
     // Stateless fallback via body.text Q&A when paramsJson is malformed and no pending entry exists
     clearInteractiveRouterStateForTests();
@@ -487,7 +489,7 @@ describe("Features B & D: Interactive helpers, router, forms, and offer cards", 
     ).toBe(true);
     expect(handled[3]?.jid).toBe("rpg-group@g.us");
     expect(handled[3]?.text.endsWith("rpg mulai party pendekar")).toBe(true);
-    expect((sent[0] as { text: string }).text).toContain("memproses di grup");
+    expect((sent[2] as { text: string }).text).toContain("memproses dan mengirim hasil di grup");
   });
 
   it("normalizes option titles across all 6 interactive forms", () => {
