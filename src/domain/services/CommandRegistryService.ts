@@ -48,6 +48,8 @@ export interface CommandRegistry {
   ): Promise<RuntimeCommandInfo>;
   removeCustom(name: string, actor: string): Promise<void>;
   resetBuiltin(name: string, actor: string): Promise<void>;
+  upsertBuiltin(info: CommandInfo, previousName?: string): Promise<RuntimeCommandInfo>;
+  reloadBuiltins(): Promise<RuntimeCommandInfo[]>;
 }
 
 export interface CommandValidationIssue {
@@ -127,6 +129,8 @@ export class CommandRegistryService implements CommandRegistry {
   private readonly customRecords = new Map<string, StoredCustomCommand>();
   private readonly cacheTtlMs: number;
   private builtins: CommandInfo[] = [];
+  private builtinsLoaded = false;
+  private lastRecords: StoredCommandRecord[] = [];
   private operations: Promise<void> = Promise.resolve();
   private storeSnapshotValid = false;
   private loadedAt = 0;
@@ -134,7 +138,9 @@ export class CommandRegistryService implements CommandRegistry {
 
   constructor(
     private readonly store: CommandStore,
-    private readonly loadBuiltins: () => Promise<CommandInfo[]>,
+    private readonly loadBuiltins: (options?: {
+      cacheBust?: boolean;
+    }) => Promise<CommandInfo[]>,
     options: { cacheTtlMs?: number } = {},
   ) {
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
@@ -340,6 +346,47 @@ export class CommandRegistryService implements CommandRegistry {
     });
   }
 
+  async upsertBuiltin(
+    info: CommandInfo,
+    previousName?: string,
+  ): Promise<RuntimeCommandInfo> {
+    return this.serialize(async () => {
+      if (!this.builtinsLoaded) {
+        this.builtins = await this.loadBuiltins();
+        this.builtinsLoaded = true;
+      }
+
+      const nextName = normalizeName(info.name);
+      const prevName = previousName ? normalizeName(previousName) : nextName;
+
+      const updatedBuiltins = [...this.builtins];
+      const existingIndex = updatedBuiltins.findIndex((entry) => {
+        const entryName = normalizeName(entry.name);
+        return entryName === prevName || entryName === nextName;
+      });
+
+      if (existingIndex >= 0) {
+        updatedBuiltins[existingIndex] = info;
+      } else {
+        updatedBuiltins.push(info);
+      }
+
+      this.builtins = updatedBuiltins;
+      await this.buildViews(this.lastRecords);
+      return this.requireView(nextName);
+    });
+  }
+
+  async reloadBuiltins(): Promise<RuntimeCommandInfo[]> {
+    return this.serialize(async () => {
+      await this.buildViews(this.lastRecords, {
+        forceReloadBuiltins: true,
+        cacheBust: true,
+      });
+      return [...this.views.values()].filter((view) => view.source === "builtin");
+    });
+  }
+
   private async refresh(): Promise<void> {
     const records = await this.store.list();
     await this.buildViews(records);
@@ -372,10 +419,19 @@ export class CommandRegistryService implements CommandRegistry {
       });
   }
 
-  private async buildViews(records: StoredCommandRecord[]): Promise<void> {
-    const builtins = await this.loadBuiltins();
+  private async buildViews(
+    records: StoredCommandRecord[],
+    options?: { forceReloadBuiltins?: boolean; cacheBust?: boolean },
+  ): Promise<void> {
+    if (!this.builtinsLoaded || options?.forceReloadBuiltins === true) {
+      this.builtins = await this.loadBuiltins(
+        options?.cacheBust ? { cacheBust: true } : undefined,
+      );
+      this.builtinsLoaded = true;
+    }
 
-    this.builtins = builtins;
+    const builtins = this.builtins;
+    this.lastRecords = records;
     this.views.clear();
     this.aliasToName.clear();
     this.builtinOverrides.clear();

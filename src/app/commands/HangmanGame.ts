@@ -25,7 +25,15 @@ interface HangmanSession {
 }
 
 // Key: gameId, Value: HangmanSession
-const activeHangmanGames: Map<string, HangmanSession> = new Map();
+// Stored on globalThis so hot-reloading HangmanGame preserves active games.
+const ACTIVE_HANGMAN_KEY = Symbol.for('wabot.hangman.activeGames');
+const activeHangmanGames: Map<string, HangmanSession> =
+    ((globalThis as Record<symbol, unknown>)[ACTIVE_HANGMAN_KEY] as Map<string, HangmanSession> | undefined) ??
+    (() => {
+        const map = new Map<string, HangmanSession>();
+        (globalThis as Record<symbol, unknown>)[ACTIVE_HANGMAN_KEY] = map;
+        return map;
+    })();
 
 function generateGameId(): string {
     return randomBytes(3).toString('hex');

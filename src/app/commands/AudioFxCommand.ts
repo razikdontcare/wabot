@@ -68,11 +68,18 @@ export const AUDIO_FX_PRESETS: Record<
 export const AUDIO_FX_NAMES = Object.keys(AUDIO_FX_PRESETS);
 
 const PENDING_AUDIO_TTL_SECONDS = 5 * 60;
-const pendingAudioSources = new NodeCache({
-  stdTTL: PENDING_AUDIO_TTL_SECONDS,
-  checkperiod: 60,
-  useClones: false,
-});
+const PENDING_AUDIO_KEY = Symbol.for("wabot.audiofx.pendingSources");
+const pendingAudioSources: NodeCache =
+  ((globalThis as Record<symbol, unknown>)[PENDING_AUDIO_KEY] as NodeCache | undefined) ??
+  (() => {
+    const cache = new NodeCache({
+      stdTTL: PENDING_AUDIO_TTL_SECONDS,
+      checkperiod: 60,
+      useClones: false,
+    });
+    (globalThis as Record<symbol, unknown>)[PENDING_AUDIO_KEY] = cache;
+    return cache;
+  })();
 
 function normalizeUserKey(id: string): string {
   return id.replace(/:[^@]+@/, "@").toLowerCase();

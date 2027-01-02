@@ -15,9 +15,14 @@ import {
   DEEP_RESEARCH_TIMEOUT_MS,
   DOCUMENT_READ_TIMEOUT_MS,
   NORMAL_TIMEOUT_MS,
+  applyResolvedMentions,
   clearActiveAIRunsForTests,
   createActivityTimeout,
 } from "../src/app/commands/AskAICommand.js";
+import {
+  clearPushNameCacheForTests,
+  rememberPushName,
+} from "../src/shared/utils/pushNameStore.js";
 import {
   clearTrackedAIMessagesForTests,
   isTrackedAIMessageId,
@@ -670,5 +675,94 @@ describe("createActivityTimeout & AI timeout defaults", () => {
     disposed.dispose();
     await new Promise((r) => setTimeout(r, 80));
     expect(disposed.signal.aborted).toBe(false);
+  });
+});
+
+describe("AskAICommand mention & reply LID resolution", () => {
+  it("replaces @LID tokens inline via applyResolvedMentions", () => {
+    const map = new Map([
+      [
+        "14726124498981",
+        {
+          jid: "14726124498981@lid",
+          id: "14726124498981",
+          displayName: "Budi",
+          isBot: false,
+          isResolved: true,
+        },
+      ],
+      [
+        "14726",
+        {
+          jid: "14726@lid",
+          id: "14726",
+          displayName: "14726",
+          isBot: false,
+          isResolved: false,
+        },
+      ],
+    ]);
+    expect(applyResolvedMentions("tolong sapa @14726124498981 dan @14726", map)).toBe(
+      "tolong sapa @Budi dan @14726",
+    );
+  });
+
+  it("resolves mentioned LIDs and quoted reply author before sending prompt to AI", async () => {
+    clearPushNameCacheForTests();
+    rememberPushName(["14726124498981@lid"], "Budi");
+    rememberPushName(["555666777@lid"], "Sari");
+
+    const cmd = new AskAICommand();
+    let capturedPrompt = "";
+    spyOn(cmd, "getAICompletion").mockImplementation(async (history) => {
+      capturedPrompt = history[history.length - 1]?.content ?? "";
+      return { text: "Halo Budi!", sentTexts: [] };
+    });
+    spyOn(AIConversationService, "getInstance").mockReturnValue({
+      addMessage: mock(async () => {}),
+      getConversationContext: async () => ({
+        messages: [{ role: "user", content: capturedPrompt }],
+      }),
+    } as unknown as AIConversationService);
+    spyOn(userRoles, "getUserRolesConsideringAlt").mockResolvedValue([]);
+
+    const fakeSock = {
+      user: { id: "628000@s.whatsapp.net", lid: "999999@lid" },
+      sendMessage: mock(async () => ({ key: { id: "out-1" } })),
+      groupMetadata: async () => ({ participants: [] }),
+    } as any;
+
+    const msg = {
+      key: { id: "in-1", remoteJid: "120363@g.us", participant: "sender@lid" },
+      pushName: "Pengirim",
+      message: {
+        extendedTextMessage: {
+          text: "!ai tolong sapa @14726124498981",
+          contextInfo: {
+            stanzaId: "quoted-1",
+            participant: "555666777@lid",
+            mentionedJid: ["14726124498981@lid"],
+            quotedMessage: {
+              conversation: "hai @14726124498981",
+            },
+          },
+        },
+      },
+    } as any;
+
+    await cmd.handleCommand(
+      ["tolong", "sapa", "@14726124498981"],
+      "120363@g.us",
+      "sender@lid",
+      fakeSock,
+      {} as any,
+      msg,
+    );
+
+    expect(capturedPrompt).toContain("by Sari");
+    expect(capturedPrompt).toContain("tolong sapa @Budi");
+    expect(capturedPrompt).toContain("[Mentioned Users]:");
+    expect(capturedPrompt).toContain("- @14726124498981 -> Budi");
+    expect(capturedPrompt).toContain("jid: 14726124498981@lid");
   });
 });

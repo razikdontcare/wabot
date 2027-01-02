@@ -23,6 +23,8 @@ jobs:
       release_version: ${{ steps.resolve.outputs.version }}
       release_tag: ${{ steps.resolve.outputs.tag }}
       latest: ${{ steps.resolve.outputs.latest }}
+      command_only_patch: ${{ steps.detect_patch.outputs.command_only_patch }}
+      patch_files: ${{ steps.detect_patch.outputs.patch_files }}
 
     steps:
       - name: Checkout code
@@ -60,6 +62,43 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Detect command-only patch
+        id: detect_patch
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+            echo "command_only_patch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" || true)
+          if [[ -z "$changed" ]]; then
+            echo "command_only_patch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          patch_files=()
+          command_only=true
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            if [[ "$file" =~ ^src/app/commands/([A-Za-z][A-Za-z0-9_-]*\.ts|prompts/[A-Za-z0-9_-]+\.md)$ ]]; then
+              patch_files+=("$file")
+            elif [[ "$file" =~ ^(tests/|docs/|SYSTEM_MAP\.md$|\.env\.example$|README\.md$|CHANGELOG\.md$) ]]; then
+              continue
+            else
+              command_only=false
+              break
+            fi
+          done <<< "$changed"
+          if [[ "$command_only" == "true" && ${#patch_files[@]} -gt 0 ]]; then
+            echo "command_only_patch=true" >> "$GITHUB_OUTPUT"
+            echo "patch_files=${patch_files[*]}" >> "$GITHUB_OUTPUT"
+            echo "Detected command-only patch: ${patch_files[*]}"
+          else
+            echo "command_only_patch=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run semantic-release
         if: github.event_name == 'push'
         uses: cycjimmy/semantic-release-action@v4
@@ -96,6 +135,47 @@ jobs:
           if ! gh release view "$TAG" > /dev/null; then
             gh release create "$TAG" --verify-tag --generate-notes --latest="$LATEST"
           fi
+
+  hot-patch:
+    needs: create-release
+    if: github.event_name == 'push' && needs.create-release.outputs.command_only_patch == 'true'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check hot-patch configuration
+        id: check_env
+        env:
+          BOT_API_URL: ${{ secrets.BOT_API_URL }}
+        run: |
+          if [[ -z "$BOT_API_URL" ]]; then
+            echo "BOT_API_URL secret not set; skipping automatic zero-downtime command hot-patch."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        if: steps.check_env.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        if: steps.check_env.outputs.enabled == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Send zero-downtime command patch
+        if: steps.check_env.outputs.enabled == 'true'
+        env:
+          BOT_API_URL: ${{ secrets.BOT_API_URL }}
+          COMMAND_PATCH_TOKEN: ${{ secrets.COMMAND_PATCH_TOKEN }}
+          API_USERNAME: ${{ secrets.API_USERNAME }}
+          API_PASSWORD: ${{ secrets.API_PASSWORD }}
+          PATCH_FILES: ${{ needs.create-release.outputs.patch_files }}
+        run: bun run scripts/hot-patch-command.ts $PATCH_FILES --no-typecheck
 
   build-and-deploy:
     needs: create-release

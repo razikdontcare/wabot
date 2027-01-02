@@ -33,6 +33,7 @@ import NodeCache from "node-cache";
 import { setCommandHandler } from "../../shared/utils/ai_tools.js";
 import { isTrackedAIMessageId } from "../../shared/utils/aiReplyTracker.js";
 import { rememberPushName } from "../../shared/utils/pushNameStore.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 
 // Import the broadcast function
 
@@ -410,6 +411,7 @@ export class BotClient {
         contacts: Array<{
           id?: string;
           lid?: string;
+          phoneNumber?: string;
           notify?: string;
           name?: string;
         }>,
@@ -417,12 +419,25 @@ export class BotClient {
         for (const c of contacts) {
           const displayName = c.notify?.trim() || c.name?.trim();
           if (displayName) {
-            rememberPushName([c.id, c.lid], displayName);
+            rememberPushName([c.id, c.lid, c.phoneNumber], displayName);
           }
         }
       };
       this.sock.ev.on("contacts.upsert", cacheContacts);
       this.sock.ev.on("contacts.update", cacheContacts);
+      this.sock.ev.on("messaging-history.set", ({ contacts, messages }) => {
+        if (Array.isArray(contacts)) {
+          cacheContacts(contacts);
+        }
+        if (Array.isArray(messages)) {
+          for (const m of messages) {
+            if (!m.key?.fromMe && m.pushName?.trim()) {
+              const sender = m.key?.participant || m.key?.remoteJid || "";
+              rememberPushName(getEffectiveUserIds(sender, m), m.pushName);
+            }
+          }
+        }
+      });
 
       this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
         try {

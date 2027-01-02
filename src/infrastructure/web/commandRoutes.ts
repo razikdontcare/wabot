@@ -1,5 +1,5 @@
 import type { Context, Hono } from "hono";
-import type { ZodError } from "zod";
+import { z, type ZodError } from "zod";
 import {
   createCustomCommandSchema,
   updateBuiltinCommandSchema,
@@ -15,6 +15,45 @@ import {
 } from "../../domain/services/CommandRegistryService.js";
 import { log } from "../config/config.js";
 import { getCommandRegistry } from "../config/commandRegistry.js";
+import {
+  CommandHotPatchService,
+  CommandPatchBadRequestError,
+  CommandPatchValidationError,
+} from "./CommandHotPatchService.js";
+
+const hotPatchFileSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+});
+
+const hotPatchBodySchema = z.union([
+  z.object({
+    files: z.array(hotPatchFileSchema).min(1),
+  }),
+  hotPatchFileSchema,
+]);
+
+const hotReloadBodySchema = z.object({
+  file: z.string().min(1).optional(),
+  name: z.string().min(1).optional(),
+  all: z.boolean().optional(),
+});
+
+const defaultHotPatchServices = new WeakMap<
+  CommandRegistry,
+  CommandHotPatchService
+>();
+
+function getDefaultHotPatchService(
+  registry: CommandRegistry,
+): CommandHotPatchService {
+  let service = defaultHotPatchServices.get(registry);
+  if (!service) {
+    service = new CommandHotPatchService({ registry });
+    defaultHotPatchServices.set(registry, service);
+  }
+  return service;
+}
 
 /** Shape returned to the admin console. Never includes `commandClass`. */
 export interface PublicCommandView {
@@ -93,6 +132,12 @@ function mapError(c: Context, error: unknown) {
       400,
     );
   }
+  if (error instanceof CommandPatchBadRequestError) {
+    return c.json({ error: error.message }, 400);
+  }
+  if (error instanceof CommandPatchValidationError) {
+    return c.json({ error: error.message }, 422);
+  }
   if (error instanceof CommandConflictError) {
     return c.json({ error: error.message }, 409);
   }
@@ -122,7 +167,53 @@ async function readJsonBody(c: Context): Promise<unknown | undefined> {
 export function registerCommandRoutes(
   app: Hono,
   getRegistry: () => Promise<CommandRegistry> = getCommandRegistry,
+  getHotPatchService: (
+    registry: CommandRegistry,
+  ) => CommandHotPatchService = getDefaultHotPatchService,
 ): void {
+  app.post("/api/commands/hot-patch", async (c) => {
+    try {
+      const registry = await getRegistry();
+      const body = await readJsonBody(c);
+      if (body === undefined) return invalidJson(c);
+
+      const parsed = hotPatchBodySchema.safeParse(body);
+      if (!parsed.success) return invalidBody(c, parsed.error);
+
+      const files =
+        "files" in parsed.data ? parsed.data.files : [parsed.data];
+      const service = getHotPatchService(registry);
+      const result = await service.applyPatchBatch(files);
+      return c.json(result);
+    } catch (error) {
+      return mapError(c, error);
+    }
+  });
+
+  app.post("/api/commands/reload", async (c) => {
+    try {
+      const registry = await getRegistry();
+      const rawText = await c.req.text();
+      let body: unknown = {};
+      if (rawText.trim()) {
+        try {
+          body = JSON.parse(rawText);
+        } catch {
+          return invalidJson(c);
+        }
+      }
+
+      const parsed = hotReloadBodySchema.safeParse(body);
+      if (!parsed.success) return invalidBody(c, parsed.error);
+
+      const service = getHotPatchService(registry);
+      const result = await service.reloadSingleOrAll(parsed.data);
+      return c.json(result);
+    } catch (error) {
+      return mapError(c, error);
+    }
+  });
+
   app.get("/api/commands", async (c) => {
     try {
       const registry = await getRegistry();
