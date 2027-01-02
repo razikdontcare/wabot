@@ -3,6 +3,7 @@ import {SessionService} from '../../domain/services/SessionService.js';
 import {BotConfig, log} from '../../infrastructure/config/config.js';
 import {Session, WebSocketInfo} from '../../shared/types/types.js';
 import {proto} from 'baileys';
+import {sendReplyButtons} from '../../shared/utils/interactiveHelper.js';
 
 type InputRPSChoice = 'rock' | 'paper' | 'scissors' | 'batu' | 'gunting' | 'kertas';
 type NormalizedRPSChoice = 'rock' | 'paper' | 'scissors';
@@ -202,11 +203,16 @@ ${BotConfig.prefix}rps stop - Hentikan game yang sedang kamu mainkan (AI atau Mu
                 return;
             }
 
-            await sock.sendMessage(jid, {
-                text: `🎮 Game Rock Paper Scissors Multiplayer dimulai oleh ${this.formatUserMention(
+            await sendReplyButtons(sock, jid, {
+                body: `🎮 Game Rock Paper Scissors Multiplayer dimulai oleh ${this.formatUserMention(
                     user
-                )}!\n\nPemain lain, kirim pilihanmu (batu/gunting/kertas) lewat *DM* ke bot: ${BotConfig.prefix}rps [pilihan]`,
+                )}!\n\nPemain lain, tap *Gabung* atau kirim pilihanmu (batu/gunting/kertas) lewat *DM* ke bot: ${BotConfig.prefix}rps [pilihan]`,
+                footer: 'Multiplayer RPS',
                 mentions: [user],
+                buttons: [
+                    {id: 'cmd:rps join', text: '🤝 Gabung (P2)'},
+                    {id: 'cmd:rps stop', text: '🛑 Stop'},
+                ],
             });
         } else {
             const existingAiSession = await sessionService.getSession<RPSSession>(jid, user);
@@ -227,8 +233,14 @@ ${BotConfig.prefix}rps stop - Hentikan game yang sedang kamu mainkan (AI atau Mu
                 });
                 return;
             }
-            await sock.sendMessage(jid, {
-                text: `Game vs AI dimulai! Pilih gerakan:\n${BotConfig.prefix}rps rock/batu\n${BotConfig.prefix}rps paper/kertas\n${BotConfig.prefix}rps scissors/gunting`,
+            await sendReplyButtons(sock, jid, {
+                body: `Game vs AI dimulai! Pilih gerakan:\n${BotConfig.prefix}rps rock/batu\n${BotConfig.prefix}rps paper/kertas\n${BotConfig.prefix}rps scissors/gunting`,
+                footer: 'Tap untuk langsung bermain',
+                buttons: [
+                    {id: 'cmd:rps batu', text: '✊ Batu'},
+                    {id: 'cmd:rps kertas', text: '✋ Kertas'},
+                    {id: 'cmd:rps gunting', text: '✌️ Gunting'},
+                ],
             });
         }
     }
@@ -594,5 +606,24 @@ ${BotConfig.prefix}rps stop - Hentikan game yang sedang kamu mainkan (AI atau Mu
             }rps [pilihan]`,
             mentions: [user, rpsSession.player1],
         });
+
+        // Best-effort DM with 1-tap move buttons for both players
+        const moveButtons = [
+            {id: 'cmd:rps batu', text: '✊ Batu'},
+            {id: 'cmd:rps kertas', text: '✋ Kertas'},
+            {id: 'cmd:rps gunting', text: '✌️ Gunting'},
+        ];
+        await Promise.allSettled([
+            sendReplyButtons(sock, rpsSession.player1, {
+                body: '🎮 *RPS Multiplayer:* Giliranmu (P1)! Pilih gerakanmu:',
+                footer: 'Pilihan dikirim rahasia ke bot',
+                buttons: moveButtons,
+            }),
+            sendReplyButtons(sock, user, {
+                body: '🎮 *RPS Multiplayer:* Giliranmu (P2)! Pilih gerakanmu:',
+                footer: 'Pilihan dikirim rahasia ke bot',
+                buttons: moveButtons,
+            }),
+        ]);
     }
 }

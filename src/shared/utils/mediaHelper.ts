@@ -305,6 +305,8 @@ export type MediaMessageInput =
       mimetype: string;
       fileName?: string;
       caption?: string;
+      previewImage?: WAMediaUpload;
+      pageCount?: number;
       contextInfo?: proto.IContextInfo;
     }
   | {
@@ -359,6 +361,10 @@ export function buildMediaMessageContent(
         mimetype: input.mimetype,
         ...(input.fileName ? { fileName: input.fileName } : {}),
         ...(input.caption ? { caption: input.caption } : {}),
+        ...(input.previewImage ? { previewImage: input.previewImage } : {}),
+        ...(typeof input.pageCount === "number" && input.pageCount > 0
+          ? { pageCount: input.pageCount }
+          : {}),
         ...(input.contextInfo ? { contextInfo: input.contextInfo } : {}),
       };
     case "sticker":

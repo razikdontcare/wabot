@@ -9,6 +9,7 @@ import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import { PDFDocument } from "pdf-lib";
 import sharp from "sharp";
+import { buildMediaMessageContent } from "../../shared/utils/mediaHelper.js";
 
 interface PdfSession {
   images: Buffer[];
@@ -400,13 +401,19 @@ export class PdfCommand extends CommandInterface {
       // Generate PDF
       const pdfBuffer = await this.createPdf(pdfSession.images);
 
-      // Send PDF
-      await sock.sendMessage(jid, {
-        document: pdfBuffer,
-        fileName: `${filename}.pdf`,
-        mimetype: "application/pdf",
-        caption: `📄 *PDF berhasil dibuat!*\n\n*Nama:* ${filename}.pdf\n*Halaman:* ${pdfSession.images.length}\n*Ukuran:* ${(pdfBuffer.length / 1024 / 1024).toFixed(2)}MB`,
-      });
+      // Send PDF with first-page previewImage & pageCount (Baileys 7.4.0)
+      await sock.sendMessage(
+        jid,
+        buildMediaMessageContent({
+          type: "document",
+          media: pdfBuffer,
+          fileName: `${filename}.pdf`,
+          mimetype: "application/pdf",
+          caption: `📄 *PDF berhasil dibuat!*\n\n*Nama:* ${filename}.pdf\n*Halaman:* ${pdfSession.images.length}\n*Ukuran:* ${(pdfBuffer.length / 1024 / 1024).toFixed(2)}MB`,
+          previewImage: pdfSession.images[0],
+          pageCount: pdfSession.images.length,
+        }),
+      );
 
       // Clear session
       await sessionService.clearSession(jid, user);
@@ -533,13 +540,19 @@ export class PdfCommand extends CommandInterface {
       // Get filename
       const filename = args.slice(1).join("_") || this.generateFilename();
 
-      // Send PDF
-      await sock.sendMessage(jid, {
-        document: pdfBuffer,
-        fileName: `${filename}.pdf`,
-        mimetype: "application/pdf",
-        caption: `📄 *PDF berhasil dibuat!*\n\n*Nama:* ${filename}.pdf\n*Ukuran:* ${(pdfBuffer.length / 1024 / 1024).toFixed(2)}MB`,
-      });
+      // Send PDF with first-page previewImage & pageCount (Baileys 7.4.0)
+      await sock.sendMessage(
+        jid,
+        buildMediaMessageContent({
+          type: "document",
+          media: pdfBuffer,
+          fileName: `${filename}.pdf`,
+          mimetype: "application/pdf",
+          caption: `📄 *PDF berhasil dibuat!*\n\n*Nama:* ${filename}.pdf\n*Ukuran:* ${(pdfBuffer.length / 1024 / 1024).toFixed(2)}MB`,
+          previewImage: processedImage,
+          pageCount: 1,
+        }),
+      );
     } catch (error) {
       log.error("Error creating quick PDF:", error);
       await sock.sendMessage(jid, {

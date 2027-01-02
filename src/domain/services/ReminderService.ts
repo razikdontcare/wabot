@@ -11,6 +11,13 @@ export interface Reminder {
     createdAt: Date; // When the reminder was created
     delivered: boolean; // Whether the reminder has been delivered
     timezone: number; // Timezone offset in hours (default 7 for WIB)
+    deliveryMode?: 'cron' | 'native'; // Default 'cron' for backward compatibility
+    scheduledMessageKey?: {
+        remoteJid?: string | null;
+        id?: string | null;
+        fromMe?: boolean | null;
+        participant?: string | null;
+    };
 }
 
 export class ReminderService {
@@ -72,6 +79,7 @@ export class ReminderService {
             .find({
                 scheduledTime: {$gte: now, $lte: future},
                 delivered: false,
+                deliveryMode: {$ne: 'native'},
             })
             .toArray();
     }
@@ -93,6 +101,10 @@ export class ReminderService {
 
         if (!includeDelivered) {
             query.delivered = false;
+            query.$or = [
+                {deliveryMode: {$ne: 'native'}},
+                {scheduledTime: {$gt: new Date()}},
+            ];
         }
 
         return await this.collection.find(query).sort({scheduledTime: 1}).toArray();
@@ -101,12 +113,25 @@ export class ReminderService {
     // Multi-user helper (handles alt IDs)
     async getUserRemindersMulti(userIds: string[], includeDelivered = false): Promise<Reminder[]> {
         const query: any = {userId: {$in: userIds}};
-        if (!includeDelivered) query.delivered = false;
+        if (!includeDelivered) {
+            query.delivered = false;
+            query.$or = [
+                {deliveryMode: {$ne: 'native'}},
+                {scheduledTime: {$gt: new Date()}},
+            ];
+        }
         return await this.collection.find(query).sort({scheduledTime: 1}).toArray();
     }
 
     async countUserRemindersMulti(userIds: string[]): Promise<number> {
-        return await this.collection.countDocuments({userId: {$in: userIds}, delivered: false});
+        return await this.collection.countDocuments({
+            userId: {$in: userIds},
+            delivered: false,
+            $or: [
+                {deliveryMode: {$ne: 'native'}},
+                {scheduledTime: {$gt: new Date()}},
+            ],
+        });
     }
 
     /**
@@ -140,7 +165,14 @@ export class ReminderService {
      * Count active reminders for a user
      */
     async countUserReminders(userId: string): Promise<number> {
-        return await this.collection.countDocuments({userId, delivered: false});
+        return await this.collection.countDocuments({
+            userId,
+            delivered: false,
+            $or: [
+                {deliveryMode: {$ne: 'native'}},
+                {scheduledTime: {$gt: new Date()}},
+            ],
+        });
     }
 
     /**

@@ -13,10 +13,8 @@ import {
   buildConversationSessionKey,
 } from "../../domain/services/AIConversationService.js";
 import { trackAIMessageId } from "../../shared/utils/aiReplyTracker.js";
-import {
-  FreeGamesService,
-  GamerPowerGiveaway,
-} from "../../domain/services/FreeGamesService.js";
+import { FreeGamesService } from "../../domain/services/FreeGamesService.js";
+import { sendFreeGameOffer } from "../../domain/services/FreeGamesFormatter.js";
 import {
   downloadShakemapBuffer,
   fetchLatestGempa,
@@ -263,12 +261,13 @@ export async function scheduleFreeGamesNotification() {
         const targetUrl = await freeGamesService.resolveRedirectLocation(
           giveaway.open_giveaway_url,
         );
-        const message = formatFreeGamesMessage(giveaway, targetUrl);
         let sentToAtLeastOneGroup = false;
 
         for (const groupJid of targetGroups) {
           try {
-            await sock.sendMessage(groupJid, { text: message });
+            await sendFreeGameOffer(sock, groupJid, giveaway, targetUrl, {
+              includeOptOutHint: true,
+            });
             sentToAtLeastOneGroup = true;
           } catch (error) {
             log.error(
@@ -394,74 +393,4 @@ export async function scheduleGempaNotification() {
   });
 
   log.info("BMKG gempa notifier scheduled (runs every 5 minutes)");
-}
-
-function formatFreeGamesMessage(
-  giveaway: GamerPowerGiveaway,
-  targetUrl: string,
-): string {
-  const endDate = formatFreeGamesEndDate(giveaway.end_date);
-  const worth =
-    giveaway.worth && giveaway.worth !== "N/A" ? giveaway.worth : "Gratis";
-
-  return [
-    "🎁 *Giveaway Game Baru Terdeteksi!*",
-    "",
-    `🎮 *${giveaway.title}*`,
-    `💰 Worth: ${worth}`,
-    `🖥️ Platform: ${giveaway.platforms || "N/A"}`,
-    `🧩 Type: ${giveaway.type || "N/A"}`,
-    `⏳ Berakhir: ${endDate}`,
-    `🔗 Link: ${targetUrl}`,
-    "",
-    "Matikan notifikasi dengan */freegames off*",
-  ].join("\n");
-}
-
-function formatFreeGamesEndDate(rawEndDate?: string): string {
-  if (!rawEndDate || rawEndDate === "N/A") {
-    return "Tidak diketahui";
-  }
-
-  const normalized = rawEndDate.trim();
-
-  const match = normalized.match(
-    /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/,
-  );
-
-  let parsedDate: Date | null = null;
-
-  if (match) {
-    const [, year, month, day, hour = "00", minute = "00", second = "00"] =
-      match;
-    parsedDate = new Date(
-      Number(year),
-      Number(month) - 1,
-      Number(day),
-      Number(hour),
-      Number(minute),
-      Number(second),
-    );
-  } else {
-    const fallback = new Date(normalized);
-    if (!Number.isNaN(fallback.getTime())) {
-      parsedDate = fallback;
-    }
-  }
-
-  if (!parsedDate) {
-    return normalized;
-  }
-
-  const formatted = new Intl.DateTimeFormat("id-ID", {
-    day: "2-digit",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone: "Asia/Jakarta",
-  }).format(parsedDate);
-
-  return `${formatted} WIB`;
 }

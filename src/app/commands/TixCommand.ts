@@ -16,6 +16,22 @@ import {
   mergeMovieLists,
   normalizeCityName,
 } from "../../domain/services/TixService.js";
+import {
+  extractLocationFromMessage,
+  registerLocationCallback,
+  requestUserLocation,
+} from "../handlers/locationReplies.js";
+import {
+  findNearestTixCity,
+  parseCoordinateString,
+  sortTheatersByDistance,
+} from "../../shared/utils/geoHelper.js";
+import {
+  sendInteractiveForm,
+  sendReplyButtons,
+} from "../../shared/utils/interactiveHelper.js";
+import { registerPendingForm } from "../handlers/interactiveRouter.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 
 const MAX_NOW_PLAYING = 25;
 const MAX_UPCOMING = 15;
@@ -26,6 +42,81 @@ const MAX_SCHEDULE_LINES = 60;
 const MAX_SCHEDULE_PER_THEATER = 8;
 const MAX_ADDRESS_LENGTH = 140;
 const MAX_AMBIGUOUS_MOVIES = 10;
+const MAX_NEARBY_THEATERS = 8;
+
+const sharedTixService = new TixService();
+
+export async function handleTixNearbyForCoords(
+  sock: WebSocketInfo,
+  jid: string,
+  coords: { lat: number; lon: number },
+  service: TixService = sharedTixService,
+): Promise<void> {
+  const cities = await service.getCities();
+  const nearest = findNearestTixCity(coords.lat, coords.lon, cities);
+  if (!nearest) {
+    await sock.sendMessage(jid, {
+      text: `${BotConfig.emoji.error} Tidak dapat menemukan kota TIX terdekat dari koordinat tersebut.`,
+    });
+    return;
+  }
+
+  const theatersResp = await service.getTheaters(nearest.city);
+  const sorted = sortTheatersByDistance(
+    coords.lat,
+    coords.lon,
+    theatersResp.theaters,
+  );
+  const shown = sorted.slice(0, MAX_NEARBY_THEATERS);
+  const cityLabel = nearest.city.name;
+  const citySlug = cityLabel.toLowerCase();
+
+  let body: string;
+  if (shown.length > 0) {
+    const blocks = shown.map((theater, idx) => {
+      const distLabel =
+        theater.distanceKm < 1
+          ? `${Math.round(theater.distanceKm * 1000)} m`
+          : `${theater.distanceKm.toFixed(1)} km`;
+      const addr = theater.address
+        ? `\n   📍 ${truncate(theater.address, MAX_ADDRESS_LENGTH)}`
+        : "";
+      return `${idx + 1}. *${theater.name}* — *${distLabel}*${addr}`;
+    });
+    body =
+      `📍 *BIOSKOP TERDEKAT (${cityLabel.toUpperCase()})*\n` +
+      `_Kota terdekat ~${Math.round(nearest.distanceKm)} km dari posisimu_\n\n` +
+      blocks.join("\n");
+  } else {
+    body =
+      `📍 Kota TIX terdekat: *${cityLabel}* (~${Math.round(nearest.distanceKm)} km).\n` +
+      `Data koordinat bioskop rinci belum tersedia, tapi kamu bisa langsung cek daftar film dan katalognya di bawah.`;
+  }
+
+  await sendReplyButtons(sock, jid, {
+    body,
+    footer: `TIX • ${cityLabel}`,
+    buttons: [
+      { id: `cmd:tix film @${citySlug}`, text: "🎬 Film Tayang" },
+      { id: `cmd:tix katalog @${citySlug}`, text: "📊 Katalog" },
+      { id: `cmd:tix bioskop @${citySlug}`, text: "🏢 Semua Bioskop" },
+    ],
+  });
+}
+
+registerLocationCallback("tix", async (sock, jid, _user, location) => {
+  try {
+    await handleTixNearbyForCoords(sock, jid, {
+      lat: location.lat,
+      lon: location.lon,
+    });
+  } catch (error) {
+    log.error("Failed to fetch nearby TIX theaters from location reply:", error);
+    await sock.sendMessage(jid, {
+      text: `${BotConfig.emoji.error} Gagal mencari bioskop terdekat dari lokasimu.`,
+    });
+  }
+});
 
 interface ParsedTixArgs {
   cityQuery?: string;
@@ -261,6 +352,8 @@ export class TixCommand extends CommandInterface {
 • *${BotConfig.prefix}tix bioskop* [@kota] — daftar bioskop + alamat
 • *${BotConfig.prefix}tix jadwal* <judul film> [@kota] [tanggal] — jam tayang satu film
 • *${BotConfig.prefix}tix katalog* [@kota] [tanggal] — ringkasan film, bioskop & harga
+• *${BotConfig.prefix}tix dekat* [lat,lon] — cari bioskop terdekat dari lokasimu (share location)
+• *${BotConfig.prefix}tix form* — form interaktif pilih kota, kategori & tanggal
 
 *Kota* ditulis dengan *@* di depannya, contoh: _@bandung_ atau _@jakarta_.
 Kalau tidak ditulis, dipakai kota default *JAKARTA*.
@@ -291,10 +384,9 @@ Judul film lebih dari satu kata bisa diapit tanda kutip: _"avengers endgame"_.
     user: string,
     sock: WebSocketInfo,
     _sessionService: SessionService,
-    _msg: proto.IWebMessageInfo,
+    msg: proto.IWebMessageInfo,
   ): Promise<void> {
     void _sessionService;
-    void _msg;
 
     const raw = args.join(" ").trim();
     if (!raw || /^(help|bantuan|\?)$/i.test(raw)) {
@@ -309,6 +401,15 @@ Judul film lebih dari satu kata bisa diapit tanda kutip: _"avengers endgame"_.
 
     try {
       switch (subcommand) {
+        case "form":
+          await this.handleForm(jid, user, sock, msg);
+          return;
+        case "dekat":
+        case "nearby":
+        case "lokasi":
+        case "terdekat":
+          await this.handleNearby(tokens, jid, user, sock, msg);
+          return;
         case "kota":
         case "city":
         case "cities":
@@ -811,6 +912,111 @@ Judul film lebih dari satu kata bisa diapit tanda kutip: _"avengers endgame"_.
     log.error("TixCommand failed:", error);
     await sock.sendMessage(jid, {
       text: `${BotConfig.emoji.error} Terjadi kesalahan saat memproses *${BotConfig.prefix}tix*. Coba lagi nanti.`,
+    });
+  }
+
+  private async handleNearby(
+    tokens: string[],
+    jid: string,
+    user: string,
+    sock: WebSocketInfo,
+    msg: proto.IWebMessageInfo,
+  ): Promise<void> {
+    const rawCoords = tokens.join("").trim();
+    const explicit = rawCoords ? parseCoordinateString(rawCoords) : null;
+    if (rawCoords && !explicit) {
+      await sock.sendMessage(jid, {
+        text: `${BotConfig.emoji.error} Format koordinat tidak valid. Contoh: *${BotConfig.prefix}tix dekat -6.2088,106.8456*`,
+      });
+      return;
+    }
+
+    const fromMsg = extractLocationFromMessage(msg, { includeQuoted: true });
+    const coords = explicit ?? (fromMsg ? { lat: fromMsg.lat, lon: fromMsg.lon } : null);
+    if (coords) {
+      await handleTixNearbyForCoords(sock, jid, coords, this.service);
+      return;
+    }
+
+    await requestUserLocation(
+      sock,
+      jid,
+      user,
+      msg,
+      "tix",
+      `📍 *Bagikan lokasimu* untuk menemukan bioskop TIX terdekat.\n` +
+        `• Di HP: tap tombol berbagi lokasi atau lampirkan → *Location*.\n` +
+        `• Di WhatsApp Web: ketik koordinat manual, contoh *${BotConfig.prefix}tix dekat -6.2088,106.8456*.\n\n` +
+        `_Permintaan lokasi berlaku 5 menit._`,
+    );
+  }
+
+  private async handleForm(
+    jid: string,
+    user: string,
+    sock: WebSocketInfo,
+    msg: proto.IWebMessageInfo,
+  ): Promise<void> {
+    registerPendingForm({
+      kind: "tix_search",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+    });
+
+    await sendInteractiveForm(sock, jid, {
+      title: "🎬 Cari Jadwal Bioskop TIX",
+      body: "Pilih kota, kategori info, dan tanggal tayang lewat form interaktif di bawah:",
+      footer: `${BotConfig.name} • TIX`,
+      fallbackText:
+        `Gunakan perintah manual:\n` +
+        `• *${BotConfig.prefix}tix film @jakarta*\n` +
+        `• *${BotConfig.prefix}tix katalog @bandung besok*\n` +
+        `• *${BotConfig.prefix}tix dekat*`,
+      form: {
+        button: "Buka Form TIX",
+        steps: [
+          {
+            type: "choice",
+            id: "city",
+            label: "Pilih kota",
+            default: "jakarta",
+            allowCustomAnswer: true,
+            options: [
+              { id: "jakarta", title: "Jakarta" },
+              { id: "bandung", title: "Bandung" },
+              { id: "surabaya", title: "Surabaya" },
+              { id: "yogyakarta", title: "Yogyakarta" },
+              { id: "semarang", title: "Semarang" },
+              { id: "medan", title: "Medan" },
+              { id: "makassar", title: "Makassar" },
+              { id: "denpasar", title: "Denpasar" },
+            ],
+          },
+          {
+            type: "pills",
+            id: "view",
+            label: "Apa yang ingin dilihat?",
+            default: "film",
+            options: [
+              { id: "film", title: "Sedang Tayang" },
+              { id: "upcoming", title: "Segera Hadir" },
+              { id: "katalog", title: "Katalog & Harga" },
+              { id: "bioskop", title: "Daftar Bioskop" },
+            ],
+          },
+          {
+            type: "pills",
+            id: "date",
+            label: "Tanggal",
+            default: "today",
+            options: [
+              { id: "today", title: "Hari Ini" },
+              { id: "besok", title: "Besok" },
+              { id: "lusa", title: "Lusa" },
+            ],
+          },
+        ],
+      },
     });
   }
 }

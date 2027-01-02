@@ -6,7 +6,9 @@ export type CapturedMessageKind =
   | "image"
   | "video"
   | "audio"
-  | "document";
+  | "document"
+  | "poll"
+  | "locationRequest";
 
 export interface CapturedCommandMessage {
   kind: CapturedMessageKind;
@@ -57,11 +59,42 @@ function describeMessageContent(
     return { kind: "text", text };
   }
 
-  if (record.sticker) return { kind: "sticker", caption };
+  if (record.sticker || record.stickerPack || record.audioStickerPack) {
+    return { kind: "sticker", caption };
+  }
   if (record.image) return { kind: "image", caption };
   if (record.video) return { kind: "video", caption };
   if (record.audio) return { kind: "audio", caption };
   if (record.document) return { kind: "document", caption };
+
+  const replyButtons = asRecord(record.replyButtons);
+  if (replyButtons && typeof replyButtons.body === "string" && replyButtons.body.trim()) {
+    return { kind: "text", text: replyButtons.body };
+  }
+
+  const list = asRecord(record.list);
+  if (list && typeof list.body === "string" && list.body.trim()) {
+    return { kind: "text", text: list.body };
+  }
+
+  const interactive = asRecord(record.interactive);
+  if (interactive && typeof interactive.body === "string" && interactive.body.trim()) {
+    return { kind: "text", text: interactive.body };
+  }
+
+  const poll = asRecord(record.poll);
+  if (poll && typeof poll.name === "string" && poll.name.trim()) {
+    return { kind: "poll", text: poll.name };
+  }
+
+  const addPollOption = asRecord(record.addPollOption);
+  if (addPollOption && typeof addPollOption.optionName === "string") {
+    return { kind: "poll", text: addPollOption.optionName };
+  }
+
+  if (record.requestLocation === true) {
+    return { kind: "locationRequest", text: "location_request" };
+  }
 
   return null;
 }

@@ -11,7 +11,12 @@ import {
   type AIModelKey,
 } from "../../infrastructure/config/config.js";
 import { getMongoClient } from "../../infrastructure/config/mongo.js";
-import { loadMcpTools } from "../../infrastructure/mcp/McpToolService.js";
+import {
+  getPendingConfirmations,
+  loadMcpTools,
+} from "../../infrastructure/mcp/McpToolService.js";
+import { registerMcpConfirmation } from "../handlers/interactiveRouter.js";
+import { sendReplyButtons } from "../../shared/utils/interactiveHelper.js";
 import {
   getEffectiveUserIds,
   getUserRolesConsideringAlt,
@@ -664,6 +669,34 @@ Nilai makna, bukan kata kunci. Riwayat, ringkasan dan kutipan hanya konteks. Nia
           );
         }
       }
+
+      // Surface 1-tap approval buttons when an MCP tool requested confirmation
+      const pendingMcp = getPendingConfirmations(sessionKey);
+      if (pendingMcp.length > 0) {
+        const toolNames = Array.from(
+          new Set(pendingMcp.map((entry) => entry.toolName)),
+        );
+        const token = registerMcpConfirmation({
+          sessionKey,
+          jid,
+          userIds: getEffectiveUserIds(user, msg),
+          toolNames,
+        });
+        const confirmSummary =
+          `⚠️ *Konfirmasi Aksi MCP*\n` +
+          `Aksi berikut menunggu persetujuanmu: *${toolNames.join(", ")}*.\n\n` +
+          `_Tap tombol di bawah atau balas pesan ini untuk menyetujui/membatalkan._`;
+        const confirmMsg = await sendReplyButtons(sock, jid, {
+          body: confirmSummary,
+          footer: "Berlaku 10 menit • 1x pakai",
+          buttons: [
+            { id: `mcp:approve:${token}`, text: "✅ Setujui" },
+            { id: `mcp:cancel:${token}`, text: "❌ Batalkan" },
+          ],
+          fallbackText: confirmSummary,
+        });
+        trackAIMessageId(confirmMsg?.key?.id);
+      }
     } catch (error) {
       console.error("Error in AI conversation:", error);
       await this.reactToMessage(sock, jid, msg, "❌");
@@ -993,6 +1026,17 @@ You have identified a research-heavy request. Follow these steps for maximum acc
                 ptt: z.boolean().optional(),
                 viewOnce: z.boolean().optional(),
                 isAnimated: z.boolean().optional(),
+                previewImageUrl: z
+                  .string()
+                  .url()
+                  .optional()
+                  .describe("Optional preview image URL for document first-page thumbnail"),
+                pageCount: z
+                  .number()
+                  .int()
+                  .positive()
+                  .optional()
+                  .describe("Optional page count for PDF/document messages"),
                 reply: z.boolean().optional().default(false),
               })
               .refine((value) => Boolean(value.url || value.dataUrl), {

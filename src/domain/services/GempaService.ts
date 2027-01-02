@@ -107,9 +107,47 @@ export async function downloadShakemapBuffer(
   }
 }
 
+import {
+  compassDirectionId,
+  haversineKm,
+  parseBmkgCoordinates,
+} from "../../shared/utils/geoHelper.js";
+
+export function describeDistanceProximity(distanceKm: number): string {
+  if (distanceKm < 50) return "Sangat dekat (< 50 km)";
+  if (distanceKm < 150) return "Dekat (50–150 km)";
+  if (distanceKm < 400) return "Menengah (150–400 km)";
+  return "Jauh (> 400 km)";
+}
+
+export function formatGempaDistanceBlock(
+  gempa: BmkgGempaEntry,
+  userLat: number,
+  userLon: number,
+): string | null {
+  const epicenter = parseBmkgCoordinates(gempa);
+  if (!epicenter) return null;
+
+  const distanceKm = haversineKm(userLat, userLon, epicenter.lat, epicenter.lon);
+  if (!Number.isFinite(distanceKm)) return null;
+
+  const direction = compassDirectionId(
+    userLat,
+    userLon,
+    epicenter.lat,
+    epicenter.lon,
+  );
+  const rounded = distanceKm < 10 ? distanceKm.toFixed(1) : Math.round(distanceKm).toLocaleString("id-ID");
+
+  return [
+    `📐 *Jarak dari Lokasimu:* ~${rounded} km ke arah *${direction}*`,
+    `⚠️ *Kategori Jarak:* ${describeDistanceProximity(distanceKm)}`,
+  ].join("\n");
+}
+
 export function formatGempaDetail(
   gempa: BmkgGempaEntry,
-  options?: { isAlert?: boolean },
+  options?: { isAlert?: boolean; userCoords?: { lat: number; lon: number } },
 ): string {
   const header = options?.isAlert
     ? "🚨 *PERINGATAN GEMPA BARU (BMKG)*"
@@ -124,6 +162,17 @@ export function formatGempaDetail(
     `📍 *Lokasi:* ${gempa.Wilayah}`,
     `🧭 *Koordinat:* ${gempa.Lintang}, ${gempa.Bujur}`,
   ];
+
+  if (options?.userCoords) {
+    const distanceBlock = formatGempaDistanceBlock(
+      gempa,
+      options.userCoords.lat,
+      options.userCoords.lon,
+    );
+    if (distanceBlock) {
+      lines.push(distanceBlock);
+    }
+  }
 
   if (gempa.Potensi) {
     lines.push(`🌊 *Potensi:* ${gempa.Potensi}`);

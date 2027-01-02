@@ -14,6 +14,42 @@ import {
   formatGempaDetail,
   formatGempaList,
 } from "../../domain/services/GempaService.js";
+import {
+  extractLocationFromMessage,
+  registerLocationCallback,
+  requestUserLocation,
+} from "../handlers/locationReplies.js";
+import { parseCoordinateString } from "../../shared/utils/geoHelper.js";
+
+export async function handleGempaDistanceForCoords(
+  sock: WebSocketInfo,
+  jid: string,
+  coords: { lat: number; lon: number },
+): Promise<void> {
+  const latest = await fetchLatestGempa();
+  const caption = formatGempaDetail(latest, { userCoords: coords });
+  const shakemap = await downloadShakemapBuffer(latest.Shakemap);
+
+  if (shakemap) {
+    await sock.sendMessage(jid, { image: shakemap, caption });
+  } else {
+    await sock.sendMessage(jid, { text: caption });
+  }
+}
+
+registerLocationCallback("gempa", async (sock, jid, _user, location) => {
+  try {
+    await handleGempaDistanceForCoords(sock, jid, {
+      lat: location.lat,
+      lon: location.lon,
+    });
+  } catch (error) {
+    log.error("Failed to compute gempa distance from location reply:", error);
+    await sock.sendMessage(jid, {
+      text: `${BotConfig.emoji.error} Gagal menghitung jarak gempa dari lokasimu. Coba lagi ya!`,
+    });
+  }
+});
 
 export class GempaCommand extends CommandInterface {
   static commandInfo: CommandInfo = {
@@ -22,6 +58,7 @@ export class GempaCommand extends CommandInterface {
     description: "Cek info gempa BMKG terbaru beserta peta guncangan & auto-alert grup.",
     helpText: `*Penggunaan:*
 • ${BotConfig.prefix}gempa — Info gempa terbaru + peta shakemap BMKG
+• ${BotConfig.prefix}gempa jarak [lat,lon] — Hitung jarak episentrum dari lokasimu (atau reply share location)
 • ${BotConfig.prefix}gempa terkini — 5 gempa terkini M≥5.0
 • ${BotConfig.prefix}gempa dirasakan — 5 gempa terbaru yang dirasakan
 • ${BotConfig.prefix}gempa alert on — Aktifkan peringatan gempa otomatis di grup (admin grup/bot)
@@ -53,6 +90,16 @@ export class GempaCommand extends CommandInterface {
 
     if (sub === "alert" || sub === "notif") {
       await this.handleAlertSubcommand(args.slice(1), jid, user, sock, msg);
+      return;
+    }
+
+    if (
+      sub === "jarak" ||
+      sub === "dekat" ||
+      sub === "lokasi" ||
+      sub === "distance"
+    ) {
+      await this.handleDistanceSubcommand(args.slice(1), jid, user, sock, msg);
       return;
     }
 
@@ -149,5 +196,49 @@ export class GempaCommand extends CommandInterface {
     await sock.sendMessage(jid, {
       text: `${BotConfig.emoji.info} Gunakan: *${BotConfig.prefix}gempa alert on*, *off*, atau *status*.`,
     });
+  }
+
+  private async handleDistanceSubcommand(
+    subArgs: string[],
+    jid: string,
+    user: string,
+    sock: WebSocketInfo,
+    msg: proto.IWebMessageInfo,
+  ): Promise<void> {
+    const rawCoords = subArgs.join("").trim();
+    const explicitCoords = rawCoords ? parseCoordinateString(rawCoords) : null;
+    if (rawCoords && !explicitCoords) {
+      await sock.sendMessage(jid, {
+        text: `${BotConfig.emoji.error} Format koordinat tidak valid. Contoh: *${BotConfig.prefix}gempa jarak -6.2088,106.8456*`,
+      });
+      return;
+    }
+
+    const fromMsg = extractLocationFromMessage(msg, { includeQuoted: true });
+    const coords = explicitCoords ?? (fromMsg ? { lat: fromMsg.lat, lon: fromMsg.lon } : null);
+
+    if (coords) {
+      try {
+        await handleGempaDistanceForCoords(sock, jid, coords);
+      } catch (error) {
+        log.error("Error in !gempa jarak:", error);
+        await sock.sendMessage(jid, {
+          text: `${BotConfig.emoji.error} Gagal mengambil data BMKG saat ini.`,
+        });
+      }
+      return;
+    }
+
+    await requestUserLocation(
+      sock,
+      jid,
+      user,
+      msg,
+      "gempa",
+      `📍 *Bagikan lokasimu* untuk menghitung jarak episentrum gempa BMKG terbaru.\n` +
+        `• Di HP: tap tombol berbagi lokasi atau lampirkan → *Location*.\n` +
+        `• Di WhatsApp Web: ketik koordinat manual, contoh *${BotConfig.prefix}gempa jarak -6.2088,106.8456*.\n\n` +
+        `_Permintaan lokasi berlaku 5 menit._`,
+    );
   }
 }

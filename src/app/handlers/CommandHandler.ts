@@ -18,6 +18,7 @@ import {
   getUserRolesConsideringAlt,
   isAdminConsideringAlt,
 } from "../../shared/utils/userRoles.js";
+import { sendListMessage } from "../../shared/utils/interactiveHelper.js";
 import { proto } from "baileys";
 import os from "os";
 import { getCommandRegistry } from "../../infrastructure/config/commandRegistry.js";
@@ -688,7 +689,29 @@ export class CommandHandler {
 
       helpText += `Gunakan ${config.prefix}help [nama perintah] untuk informasi lebih detail.`;
 
-      await sock.sendMessage(jid, { text: helpText });
+      const allEntries = this.registry?.listSync() ?? [];
+      const toRows = (cat: CommandInfo["category"]) =>
+        allEntries
+          .filter((info) => info.category === cat)
+          .slice(0, 10)
+          .map((info) => ({
+            id: `cmd:help ${info.name}`,
+            title: `${config.prefix}${info.name}`,
+            description: info.description,
+          }));
+
+      await sendListMessage(sock, jid, {
+        body: helpText,
+        footer: `Total ${allEntries.length} perintah • Tap menu untuk detail`,
+        buttonText: "Buka Daftar Menu",
+        sections: [
+          { title: "Game", rows: toRows("game") },
+          { title: "Umum", rows: toRows("general") },
+          { title: "Utilitas", rows: toRows("utility") },
+          { title: "Admin", rows: toRows("admin") },
+        ],
+        fallbackText: helpText,
+      });
       return;
     }
 

@@ -13,6 +13,9 @@ import {
 import { CommandHandler } from "../handlers/CommandHandler.js";
 import { handleIncomingCalls } from "../handlers/callAutoReject.js";
 import { handleStickerAudioReply } from "../handlers/stickerAudioReplies.js";
+import { handleInteractiveResponse } from "../handlers/interactiveRouter.js";
+import { handlePendingLocationReply } from "../handlers/locationReplies.js";
+import { handleStickerPackPassiveMedia } from "../handlers/stickerPackSessions.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
   BotConfig,
@@ -474,8 +477,39 @@ export class BotClient {
             // Get current config for allowFromMe check
             const config = await getCurrentConfig().catch(() => BotConfig);
             if (m.key.fromMe && !config.allowFromMe) continue;
+            if (
+              await handleInteractiveResponse(
+                this.commandHandler,
+                this.sock!,
+                baseJid,
+                baseUser,
+                m,
+              )
+            ) {
+              continue;
+            }
+            if (
+              await handlePendingLocationReply(
+                this.sock!,
+                baseJid,
+                baseUser,
+                m,
+              )
+            ) {
+              continue;
+            }
             if (await handleStickerAudioReply(this.sock!, baseJid, baseUser, m))
               continue;
+            if (
+              await handleStickerPackPassiveMedia(
+                this.sock!,
+                baseJid,
+                baseUser,
+                m,
+              )
+            ) {
+              continue;
+            }
 
             const mentionedJids = [
               ...(m.message?.extendedTextMessage?.contextInfo?.mentionedJid ||

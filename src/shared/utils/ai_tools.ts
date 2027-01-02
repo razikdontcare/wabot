@@ -77,6 +77,8 @@ export interface SendMediaParams {
   ptt?: boolean;
   viewOnce?: boolean;
   isAnimated?: boolean;
+  previewImageUrl?: string;
+  pageCount?: number;
   reply?: boolean;
 }
 
@@ -1220,15 +1222,34 @@ export async function send_chat_media(
         viewOnce: params.viewOnce,
       });
       break;
-    case "document":
+    case "document": {
+      let previewImage: WAMediaUpload | undefined;
+      if (params.previewImageUrl?.trim()) {
+        const previewUrl = new URL(params.previewImageUrl.trim());
+        if (previewUrl.protocol !== "http:" && previewUrl.protocol !== "https:") {
+          throw new Error("Hanya URL http/https yang diizinkan untuk previewImageUrl.");
+        }
+        await checkSSRF(previewUrl);
+        const previewHead = await probeRemoteMediaHead(previewUrl);
+        if (previewHead.contentLength && previewHead.contentLength > 16 * 1024 * 1024) {
+          throw new Error("Ukuran previewImageUrl melebihi batas 16 MB.");
+        }
+        previewImage = { url: previewUrl.toString() };
+      } else if (mimetype.toLowerCase().startsWith("image/")) {
+        previewImage = media;
+      }
+
       payload = buildMediaMessageContent({
         type: "document",
         media,
         mimetype,
         fileName: resolvedFileName,
         caption,
+        previewImage,
+        pageCount: params.pageCount,
       });
       break;
+    }
     case "sticker":
       payload = buildMediaMessageContent({
         type: "sticker",
