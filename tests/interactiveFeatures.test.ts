@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import type { AnyMessageContent } from "baileys";
+import {
+  generateWAMessageContent,
+  type AnyMessageContent,
+} from "baileys";
+import { patchInteractiveMessageForDevice } from "../node_modules/baileys/lib/Utils/interactive-messages.js";
 import {
   normalizeInteractiveTap,
   sendInteractiveForm,
@@ -12,9 +16,16 @@ import {
   buildCommandFromFormAnswers,
   clearInteractiveRouterStateForTests,
   handleInteractiveResponse,
+  inferFormKindFromAnswers,
   registerMcpConfirmation,
   registerPendingForm,
 } from "../src/app/handlers/interactiveRouter.js";
+import {
+  clearLocationRepliesForTests,
+  handlePendingLocationReply,
+  registerLocationCallback,
+  requestUserLocation,
+} from "../src/app/handlers/locationReplies.js";
 import {
   parseFreeGamesEndDate,
   sendFreeGameOffer,
@@ -42,6 +53,7 @@ function createFakeSock(failFirst = false) {
 describe("Features B & D: Interactive helpers, router, forms, and offer cards", () => {
   beforeEach(() => {
     clearInteractiveRouterStateForTests();
+    clearLocationRepliesForTests();
     clearPendingConfirmations("chat:user");
   });
 
@@ -304,5 +316,301 @@ describe("Features B & D: Interactive helpers, router, forms, and offer cards", 
       await handleInteractiveResponse(fakeHandler, sock, "u1@s.whatsapp.net", "u1@s.whatsapp.net", formReply),
     ).toBe(true);
     expect(handled[0]?.endsWith("tix film @surabaya --now")).toBe(true);
+  });
+
+  it("handles cross-chat Group -> DM form submissions, Android wrappers, and multi-member group forms", async () => {
+    const handled: Array<{ text: string; jid: string; bypassCooldown?: boolean }> = [];
+    const fakeHandler = {
+      handleCommand: async (
+        text: string,
+        jid: string,
+        _user: string,
+        _sock: WebSocketInfo,
+        _msg: unknown,
+        options?: { bypassCooldown?: boolean },
+      ) => {
+        handled.push({ text, jid, bypassCooldown: options?.bypassCooldown });
+      },
+    } as unknown as CommandHandler;
+    const { sock, sent } = createFakeSock(false);
+
+    registerPendingForm({
+      kind: "dl_request",
+      jid: "group1@g.us",
+      userIds: ["owner@s.whatsapp.net"],
+      messageId: "form-msg-1",
+      allowAnyGroupMember: true,
+    });
+
+    // Exact Android behavior: form sent in group, reply delivered to bot DM with stanzaId & remoteJid
+    const androidDmReply = {
+      key: { remoteJid: "owner@s.whatsapp.net", id: "dm-reply-1" },
+      message: {
+        interactiveResponseMessage: {
+          body: {
+            text: "URL (http/https)\nhttps://vt.tiktok.com/YSJWj6EqLe/\n\nPilih format\n🎬 Video (MP4)\n\nOpsi TikTok (opsional)\nNormal",
+          },
+          contextInfo: {
+            stanzaId: "form-msg-1",
+            remoteJid: "group1@g.us",
+          },
+          nativeFlowResponseMessage: {
+            name: "form_message",
+            paramsJson: JSON.stringify({
+              response: JSON.stringify({
+                url: "https://vt.tiktok.com/YSJWj6EqLe/",
+                mode: "🎬 Video (MP4)",
+                extra: "Normal",
+              }),
+            }),
+          },
+        },
+      },
+    };
+
+    const tap = normalizeInteractiveTap(androidDmReply);
+    expect(tap?.kind).toBe("form");
+    expect(tap?.quotedRemoteJid).toBe("group1@g.us");
+
+    expect(
+      await handleInteractiveResponse(
+        fakeHandler,
+        sock,
+        "owner@s.whatsapp.net",
+        "owner@s.whatsapp.net",
+        androidDmReply,
+      ),
+    ).toBe(true);
+    expect(handled[0]).toEqual({
+      text: expect.stringContaining("dl https://vt.tiktok.com/YSJWj6EqLe/"),
+      jid: "owner@s.whatsapp.net",
+      bypassCooldown: true,
+    });
+
+    // Another group member can still submit the same group form (msg:<id> kept for TTL)
+    const memberReply = {
+      key: { remoteJid: "member2@s.whatsapp.net", id: "dm-reply-2" },
+      message: {
+        interactiveResponseMessage: {
+          contextInfo: {
+            stanzaId: "form-msg-1",
+            remoteJid: "group1@g.us",
+          },
+          nativeFlowResponseMessage: {
+            name: "form_message",
+            paramsJson: JSON.stringify({
+              flow_token: "tok-123",
+              version: 2,
+              url: "https://vt.tiktok.com/second/",
+              mode: "🎵 Audio (OGG/Opus)",
+              extra: "Mode curl-ua",
+            }),
+          },
+        },
+      },
+    };
+    expect(
+      await handleInteractiveResponse(
+        fakeHandler,
+        sock,
+        "member2@s.whatsapp.net",
+        "member2@s.whatsapp.net",
+        memberReply,
+      ),
+    ).toBe(true);
+    expect(handled[1]?.text.endsWith("dl audio --curl-ua https://vt.tiktok.com/second/")).toBe(true);
+    expect(handled[1]?.jid).toBe("member2@s.whatsapp.net");
+
+    // Stateless fallback via body.text Q&A when paramsJson is malformed and no pending entry exists
+    clearInteractiveRouterStateForTests();
+    const bodyOnlyReply = {
+      key: { remoteJid: "user3@s.whatsapp.net", id: "dm-reply-3" },
+      message: {
+        interactiveResponseMessage: {
+          body: {
+            text: "URL (http/https)\nhttps://vt.tiktok.com/bodyonly/\n\nPilih format\n📄 Audio sebagai Dokumen (MP3)\n\nOpsi TikTok (opsional)\nNormal",
+          },
+          nativeFlowResponseMessage: {
+            name: "form_message",
+            paramsJson: "{not-json",
+          },
+        },
+      },
+    };
+    expect(inferFormKindFromAnswers(normalizeInteractiveTap(bodyOnlyReply)!.kind === "form" ? (normalizeInteractiveTap(bodyOnlyReply) as { answers: Record<string, string> }).answers : {})).toBe("dl_request");
+    expect(
+      await handleInteractiveResponse(
+        fakeHandler,
+        sock,
+        "user3@s.whatsapp.net",
+        "user3@s.whatsapp.net",
+        bodyOnlyReply,
+      ),
+    ).toBe(true);
+    expect(handled[2]?.text.endsWith("dl audio --doc https://vt.tiktok.com/bodyonly/")).toBe(true);
+
+    // RPG party mode submitted in DM routes back to origin group and sends DM ack
+    registerPendingForm({
+      kind: "rpg_setup",
+      jid: "rpg-group@g.us",
+      userIds: ["hero@s.whatsapp.net"],
+      messageId: "rpg-form-1",
+      allowAnyGroupMember: true,
+    });
+    const rpgPartyReply = {
+      key: { remoteJid: "hero@s.whatsapp.net", id: "dm-reply-4" },
+      message: {
+        interactiveResponseMessage: {
+          contextInfo: {
+            stanzaId: "rpg-form-1",
+            remoteJid: "rpg-group@g.us",
+          },
+          nativeFlowResponseMessage: {
+            name: "form_message",
+            paramsJson: JSON.stringify({
+              mode: "Party",
+              archetype: "Pendekar (Tangguh)",
+              hero_name: "Bima",
+            }),
+          },
+        },
+      },
+    };
+    expect(
+      await handleInteractiveResponse(
+        fakeHandler,
+        sock,
+        "hero@s.whatsapp.net",
+        "hero@s.whatsapp.net",
+        rpgPartyReply,
+      ),
+    ).toBe(true);
+    expect(handled[3]?.jid).toBe("rpg-group@g.us");
+    expect(handled[3]?.text.endsWith("rpg mulai party pendekar")).toBe(true);
+    expect((sent[0] as { text: string }).text).toContain("memproses di grup");
+  });
+
+  it("normalizes option titles across all 6 interactive forms", () => {
+    expect(
+      buildCommandFromFormAnswers("dl_request", {
+        url: "cek link ini https://vt.tiktok.com/abc/ keren",
+        mode: "📄 Video sebagai Dokumen",
+        extra: "Mode curl-ua",
+      }),
+    ).toBe("dl --doc --curl-ua https://vt.tiktok.com/abc/");
+    expect(
+      buildCommandFromFormAnswers("cekresi_track", {
+        courier: "Shopee Express (SPX)",
+        resi: "SPXID 999",
+      }),
+    ).toBe("cekresi spx SPXID999");
+    expect(
+      buildCommandFromFormAnswers("kurs_convert", {
+        from: "USD (Dolar AS)",
+        to: "IDR (Rupiah)",
+        amount: "25",
+      }),
+    ).toBe("kurs 25 USD IDR");
+    expect(
+      buildCommandFromFormAnswers("rpg_setup", {
+        mode: "Solo",
+        archetype: "Penjelajah (Lincah)",
+        hero_name: "Raka",
+      }),
+    ).toBe("rpg mulai solo penjelajah Raka");
+    expect(
+      buildCommandFromFormAnswers("remind_create", {
+        time_preset: "Besok pagi (08:00)",
+        delivery: "Native WA",
+        message: "Standup",
+      }),
+    ).toBe("remind --native besok pagi | Standup");
+    expect(
+      buildCommandFromFormAnswers("tix_search", {
+        city: "Jakarta",
+        view: "Sedang Tayang",
+        date: "Hari Ini",
+      }),
+    ).toBe("tix film @jakarta --now");
+  });
+
+  it("sendOfferCard omits cta_copy alongside limitedTimeOffer so Android device=0 stays unwrapped while device=1 gets cta_copy", async () => {
+    const { sock, sent } = createFakeSock(false);
+    await sendOfferCard(sock, "123@s.whatsapp.net", {
+      offerTitle: "Diskon 90%",
+      body: "Promo terbatas",
+      copyCode: "https://example.com/deal",
+      url: "https://example.com/deal",
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const payload = sent[0] as {
+      interactive: {
+        nativeFlow: {
+          buttons: Array<{ type: string }>;
+          limitedTimeOffer: { copyCode?: string; url?: string };
+        };
+      };
+    };
+    expect(payload.interactive.nativeFlow.buttons.map((b) => b.type)).toEqual(["cta_url"]);
+    expect(payload.interactive.nativeFlow.limitedTimeOffer.copyCode).toBe("https://example.com/deal");
+
+    const built = await generateWAMessageContent(sent[0], { upload: async () => ({}) } as never);
+    const forPhone = patchInteractiveMessageForDevice(built, "123@s.whatsapp.net");
+    const forWeb = patchInteractiveMessageForDevice(built, "123:1@s.whatsapp.net");
+
+    expect(forPhone?.documentWithCaptionMessage).toBeFalsy();
+    expect(forPhone?.interactiveMessage?.nativeFlowMessage?.messageParamsJson).toContain("limited_time_offer");
+    const webButtons = forWeb?.interactiveMessage?.nativeFlowMessage?.buttons ?? [];
+    expect(webButtons.some((b) => b.name === "cta_copy")).toBe(true);
+
+    // Copy-only offer card should also work cleanly with buttons: []
+    await sendOfferCard(sock, "123@s.whatsapp.net", {
+      offerTitle: "Copy Only",
+      body: "Salin kode",
+      copyCode: "PROMO2027",
+    });
+    const copyOnlyBuilt = await generateWAMessageContent(sent[1], { upload: async () => ({}) } as never);
+    const copyOnlyPhone = patchInteractiveMessageForDevice(copyOnlyBuilt, "123@s.whatsapp.net");
+    const copyOnlyWeb = patchInteractiveMessageForDevice(copyOnlyBuilt, "123:1@s.whatsapp.net");
+    expect(copyOnlyPhone?.documentWithCaptionMessage).toBeFalsy();
+    expect(copyOnlyWeb?.interactiveMessage?.nativeFlowMessage?.buttons?.some((b) => b.name === "cta_copy")).toBe(true);
+  });
+
+  it("allows replying with GPS location in DM after requesting location in a group", async () => {
+    const received: Array<{ jid: string; lat: number; lon: number; origin: string }> = [];
+    registerLocationCallback("gempa", async (_sock, jid, _user, loc, pending) => {
+      received.push({ jid, lat: loc.lat, lon: loc.lon, origin: pending.jid });
+    });
+
+    const { sock } = createFakeSock(false);
+    await requestUserLocation(
+      sock,
+      "group-loc@g.us",
+      "user-loc@s.whatsapp.net",
+      { key: { remoteJid: "group-loc@g.us" } },
+      "gempa",
+      "Share lokasi",
+    );
+
+    const locReply = {
+      key: { remoteJid: "user-loc@s.whatsapp.net", id: "loc-1" },
+      message: {
+        locationMessage: {
+          degreesLatitude: -6.2,
+          degreesLongitude: 106.8,
+        },
+      },
+    };
+    expect(
+      await handlePendingLocationReply(sock, "user-loc@s.whatsapp.net", "user-loc@s.whatsapp.net", locReply),
+    ).toBe(true);
+    expect(received).toEqual([
+      { jid: "user-loc@s.whatsapp.net", lat: -6.2, lon: 106.8, origin: "group-loc@g.us" },
+    ]);
+    // Single-use consumed
+    expect(
+      await handlePendingLocationReply(sock, "group-loc@g.us", "user-loc@s.whatsapp.net", locReply),
+    ).toBe(false);
   });
 });

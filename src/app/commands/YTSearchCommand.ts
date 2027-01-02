@@ -1,4 +1,5 @@
 import {proto} from 'baileys';
+import NodeCache from 'node-cache';
 import {CommandInfo, CommandInterface} from '../handlers/CommandInterface.js';
 import {WebSocketInfo} from '../../shared/types/types.js';
 import {SessionService} from '../../domain/services/SessionService.js';
@@ -10,6 +11,33 @@ import {
 } from '../../shared/utils/ffmpeg.js';
 import {buildMediaMessageContent} from '../../shared/utils/mediaHelper.js';
 import {sendListMessage} from '../../shared/utils/interactiveHelper.js';
+
+const YTS_CHAT_CACHE_TTL_SECONDS = 10 * 60;
+const latestChatYtsResults = new NodeCache({
+    stdTTL: YTS_CHAT_CACHE_TTL_SECONDS,
+    checkperiod: 60,
+    useClones: false,
+});
+
+export function clearYtsChatCacheForTests(): void {
+    latestChatYtsResults.flushAll();
+}
+
+export function setLatestChatYtsResults(
+    jid: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    videos: any[],
+): void {
+    latestChatYtsResults.set(jid, {videos});
+}
+
+export function getLatestChatYtsResults(
+    jid: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): any[] | undefined {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return latestChatYtsResults.get<{ videos: any[] }>(jid)?.videos;
+}
 
 export class YTSearchCommand extends CommandInterface {
     static commandInfo: CommandInfo = {
@@ -49,16 +77,17 @@ export class YTSearchCommand extends CommandInterface {
         // Jika input berupa angka (atau angka + audio), artinya user ingin download dari hasil pencarian terakhir
         const nomor = parseInt(args[0], 10);
         if (!isNaN(nomor)) {
-            // Cek session hasil pencarian
+            // Cek session hasil pencarian user dulu, lalu fallback ke cache level-chat (10 menit)
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const session = await sessionService.getSession<{ videos: any[] }>(jid, user);
-            if (!session || !session.data || !session.data.videos || session.data.videos.length < nomor || nomor < 1) {
+            const videos = session?.data?.videos ?? getLatestChatYtsResults(jid);
+            if (!videos || videos.length < nomor || nomor < 1) {
                 await sock.sendMessage(jid, {
                     text: 'Tidak ada hasil pencarian sebelumnya atau nomor tidak valid. Silakan cari dulu dengan ytsearch.',
                 });
                 return;
             }
-            const video = session.data.videos[nomor - 1];
+            const video = videos[nomor - 1];
             if (!video) {
                 await sock.sendMessage(jid, {text: 'Nomor video tidak ditemukan.'});
                 return;
@@ -174,6 +203,12 @@ export class YTSearchCommand extends CommandInterface {
             }
 
             const videos = result.videos.filter((v) => v.duration.seconds < 1800).slice(0, 5);
+            if (videos.length === 0) {
+                await sock.sendMessage(jid, {
+                    text: `Tidak ada video berdurasi di bawah 30 menit untuk: ${query}`,
+                });
+                return;
+            }
             let text = `*Hasil Pencarian: ${query}*\n\n`;
 
             videos.forEach((video, index) => {
@@ -182,8 +217,9 @@ export class YTSearchCommand extends CommandInterface {
                 text += `Durasi: ${video.timestamp} | Views: ${video.views}\n\n`;
             });
 
-            // Simpan hasil ke session agar bisa diakses user untuk download
+            // Simpan hasil ke session user dan cache level-chat agar anggota grup lain juga bisa memilih
             await sessionService.setSession(jid, user, 'ytsearch', {videos});
+            setLatestChatYtsResults(jid, videos);
 
             text += `Gunakan kembali perintah dengan nomor urutan (misal: 1 atau 2 audio) untuk download video/audio, atau tap menu di bawah.`;
 

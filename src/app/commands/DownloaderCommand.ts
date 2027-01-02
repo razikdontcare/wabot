@@ -620,13 +620,7 @@ export class DownloaderCommand extends CommandInterface {
     sock: WebSocketInfo,
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
-    registerPendingForm({
-      kind: "dl_request",
-      jid,
-      userIds: getEffectiveUserIds(user, msg),
-    });
-
-    await sendInteractiveForm(sock, jid, {
+    const sent = await sendInteractiveForm(sock, jid, {
       title: "📥 Downloader Media",
       body: "Tempel URL YouTube/TikTok/IG/Threads lalu pilih format unduhan:",
       footer: `${BotConfig.name} Downloader`,
@@ -673,6 +667,14 @@ export class DownloaderCommand extends CommandInterface {
           },
         ],
       },
+    });
+
+    registerPendingForm({
+      kind: "dl_request",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+      messageId: sent?.key?.id ?? undefined,
+      allowAnyGroupMember: jid.endsWith("@g.us"),
     });
   }
 

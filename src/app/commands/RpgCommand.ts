@@ -770,13 +770,7 @@ export class RpgCommand extends CommandInterface {
     msg: proto.IWebMessageInfo,
     isGroup: boolean,
   ): Promise<void> {
-    registerPendingForm({
-      kind: "rpg_setup",
-      jid,
-      userIds: getEffectiveUserIds(user, msg),
-    });
-
-    await sendInteractiveForm(sock, jid, {
+    const sent = await sendInteractiveForm(sock, jid, {
       title: "🧙 Setup Petualangan RPG",
       body: "Pilih mode permainan, class karakter, dan nama pahlawanmu lewat form di bawah:",
       footer: `${BotConfig.name} RPG`,
@@ -822,6 +816,14 @@ export class RpgCommand extends CommandInterface {
           },
         ],
       },
+    });
+
+    registerPendingForm({
+      kind: "rpg_setup",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+      messageId: sent?.key?.id ?? undefined,
+      allowAnyGroupMember: jid.endsWith("@g.us"),
     });
   }
 

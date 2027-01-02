@@ -1,4 +1,4 @@
-import { proto } from "baileys";
+import { normalizeMessageContent, proto } from "baileys";
 import NodeCache from "node-cache";
 import { spawn } from "child_process";
 import { promises as fs } from "fs";
@@ -98,6 +98,22 @@ export function rememberPendingAudioSource(
   }
 }
 
+export function getPendingAudioSource(
+  jid: string,
+  userIds: string[],
+): proto.IWebMessageInfo | null {
+  for (const id of userIds) {
+    const hit = pendingAudioSources.get<{
+      sourceMsg: proto.IWebMessageInfo;
+      ownerIds: string[];
+    }>(audioCacheKey(jid, id));
+    if (hit) {
+      return hit.sourceMsg;
+    }
+  }
+  return null;
+}
+
 export function takePendingAudioSource(
   jid: string,
   userIds: string[],
@@ -122,20 +138,11 @@ export function clearPendingAudioSourcesForTests(): void {
 }
 
 function messageHasAudioOrVideo(msg: proto.IWebMessageInfo): boolean {
-  const direct = msg.message;
+  const direct = normalizeMessageContent(msg.message);
   if (direct?.audioMessage || direct?.videoMessage) return true;
   const ctx = getContextInfo(msg);
-  const quoted = ctx?.quotedMessage;
-  return Boolean(
-    quoted?.audioMessage ||
-      quoted?.videoMessage ||
-      quoted?.ephemeralMessage?.message?.audioMessage ||
-      quoted?.ephemeralMessage?.message?.videoMessage ||
-      quoted?.viewOnceMessage?.message?.audioMessage ||
-      quoted?.viewOnceMessage?.message?.videoMessage ||
-      quoted?.viewOnceMessageV2?.message?.audioMessage ||
-      quoted?.viewOnceMessageV2?.message?.videoMessage,
-  );
+  const quoted = normalizeMessageContent(ctx?.quotedMessage);
+  return Boolean(quoted?.audioMessage || quoted?.videoMessage);
 }
 
 export async function applyAudioEffectToFile(
@@ -308,7 +315,7 @@ Reply audio -> ${BotConfig.prefix}audiofx slowed --file`,
         DEFAULT_MAX_MEDIA_BYTES,
       );
       if (!media) {
-        const pendingSource = takePendingAudioSource(
+        const pendingSource = getPendingAudioSource(
           jid,
           getEffectiveUserIds(user, msg),
         );

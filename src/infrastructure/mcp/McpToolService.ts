@@ -8,11 +8,18 @@ import {
   type McpServerDefinition,
 } from "./mcpServers.js";
 
-const CONNECT_TIMEOUT_MS = 8_000;
-const CALL_TIMEOUT_MS = 30_000;
+function parsePositiveMsEnv(envName: string, fallbackMs: number): number {
+  const raw = process.env[envName];
+  if (!raw) return fallbackMs;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : fallbackMs;
+}
+
+const CONNECT_TIMEOUT_MS = parsePositiveMsEnv("MCP_CONNECT_TIMEOUT_MS", 15_000);
+const CALL_TIMEOUT_MS = parsePositiveMsEnv("MCP_CALL_TIMEOUT_MS", 90_000);
 const CONNECTION_TTL_MS = 10 * 60_000;
 /** Longer than any AI turn, so a turn can finish on a connection being retired. */
-const RETIRE_DELAY_MS = 5 * 60_000;
+const RETIRE_DELAY_MS = 12 * 60_000;
 const CONFIRMATION_TTL_MS = 10 * 60_000;
 const MAX_RESULT_CHARS = 24_000;
 

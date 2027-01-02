@@ -47,12 +47,7 @@ export class CurrencyCommand extends CommandInterface {
     }
 
     if (args.length === 0 || args[0]?.toLowerCase() === "form") {
-      registerPendingForm({
-        kind: "kurs_convert",
-        jid,
-        userIds: getEffectiveUserIds(user, msg),
-      });
-      await sendInteractiveForm(sock, jid, {
+      const sent = await sendInteractiveForm(sock, jid, {
         title: "💱 Konversi Mata Uang",
         body: "Pilih mata uang asal, tujuan, dan jumlah yang ingin dikonversi:",
         footer: `${BotConfig.name} Kurs`,
@@ -105,6 +100,13 @@ export class CurrencyCommand extends CommandInterface {
             },
           ],
         },
+      });
+      registerPendingForm({
+        kind: "kurs_convert",
+        jid,
+        userIds: getEffectiveUserIds(user, msg),
+        messageId: sent?.key?.id ?? undefined,
+        allowAnyGroupMember: jid.endsWith("@g.us"),
       });
       return;
     }

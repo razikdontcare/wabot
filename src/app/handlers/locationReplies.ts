@@ -46,6 +46,10 @@ function cacheKey(jid: string, userId: string): string {
   return `${jid}:${normalizeId(userId)}`;
 }
 
+function userCacheKey(userId: string): string {
+  return `user:${normalizeId(userId)}`;
+}
+
 export function registerLocationCallback(
   feature: LocationFeature,
   callback: LocationCallback,
@@ -122,6 +126,7 @@ export async function requestUserLocation(
   };
   for (const id of userIds) {
     pendingRequests.set(cacheKey(jid, id), entry);
+    pendingRequests.set(userCacheKey(id), entry);
   }
 
   // Per Baileys wiki: some clients (e.g. WhatsApp Web) do not render requestLocation.
@@ -156,11 +161,21 @@ export async function handlePendingLocationReply(
       break;
     }
   }
+  if (!pending && !jid.endsWith("@g.us")) {
+    for (const id of senderIds) {
+      const hit = pendingRequests.get<PendingLocationRequest>(userCacheKey(id));
+      if (hit) {
+        pending = hit;
+        break;
+      }
+    }
+  }
   if (!pending) return false;
 
-  // Single-use consumption across all linked PN/LID keys
+  // Single-use consumption across all linked PN/LID keys (both origin chat & cross-chat fallback)
   for (const id of pending.userIds) {
-    pendingRequests.del(cacheKey(jid, id));
+    pendingRequests.del(cacheKey(pending.jid, id));
+    pendingRequests.del(userCacheKey(id));
   }
 
   const handler = callbacks.get(pending.feature);

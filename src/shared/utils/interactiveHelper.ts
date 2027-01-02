@@ -1,5 +1,6 @@
 import {
   getInteractiveResponse,
+  normalizeMessageContent,
   type AnyMessageContent,
   type FormAnswers,
   type FormOptions,
@@ -29,6 +30,7 @@ export type NormalizedInteractiveTap =
       title: string;
       quotedId?: string;
       quotedParticipant?: string;
+      quotedRemoteJid?: string;
     }
   | {
       kind: "list";
@@ -37,6 +39,7 @@ export type NormalizedInteractiveTap =
       description?: string;
       quotedId?: string;
       quotedParticipant?: string;
+      quotedRemoteJid?: string;
     }
   | {
       kind: "form";
@@ -44,6 +47,8 @@ export type NormalizedInteractiveTap =
       answers: FormAnswers;
       quotedId?: string;
       quotedParticipant?: string;
+      quotedRemoteJid?: string;
+      rawText?: string;
     };
 
 export interface ReplyButtonInput {
@@ -109,12 +114,144 @@ export function truncateLabel(text: string, maxLength: number): string {
   return `${clean.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
 }
 
+const FORM_METADATA_KEYS = new Set([
+  "__proto__",
+  "response",
+  "flow_token",
+  "version",
+  "payload",
+]);
+
+const FORM_LABEL_TO_ID: Record<string, string> = {
+  "url (http/https)": "url",
+  "pilih format": "mode",
+  "opsi tiktok (opsional)": "extra",
+  "pilih kurir": "courier",
+  "masukkan nomor resi (tanpa spasi)": "resi",
+  "nomor resi": "resi",
+  "dari mata uang": "from",
+  "ke mata uang": "to",
+  "jumlah (contoh: 50, 100k, 2jt)": "amount",
+  nominal: "amount",
+  "mode permainan": "mode",
+  "pilih class karakter": "archetype",
+  "nama pahlawan": "hero_name",
+  "kapan harus diingatkan?": "time_preset",
+  "mode pengiriman": "delivery",
+  "pesan reminder": "message",
+  "waktu kustom (jika pilih 'tulis waktu sendiri')": "custom_time",
+  "pilih kota": "city",
+  "apa yang ingin dilihat?": "view",
+  tanggal: "date",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function collectStringAnswers(
+  source: Record<string, unknown>,
+  skipMetadata = true,
+): FormAnswers {
+  const answers: FormAnswers = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (skipMetadata && FORM_METADATA_KEYS.has(key)) continue;
+    if (typeof value === "string") {
+      answers[key] = value;
+    } else if (
+      Array.isArray(value) &&
+      value.every((item) => typeof item === "string")
+    ) {
+      answers[key] = value;
+    }
+  }
+  return answers;
+}
+
+function parseFormattedFormBodyText(text: string): FormAnswers {
+  const answers: FormAnswers = {};
+  const blocks = text.split(/\r?\n\s*\r?\n/);
+  for (const block of blocks) {
+    const lines = block
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+    const labelKey = lines[0].toLowerCase().replace(/\s+/g, " ");
+    const fieldId = FORM_LABEL_TO_ID[labelKey];
+    if (!fieldId) continue;
+    answers[fieldId] = lines.slice(1).join(" ").trim();
+  }
+  return answers;
+}
+
+function extractFormAnswers(
+  response: Extract<NonNullable<ReturnType<typeof getInteractiveResponse>>, { type: "native_flow" }>,
+): FormAnswers | null {
+  if (response.answers && Object.keys(response.answers).length > 0) {
+    return response.answers;
+  }
+
+  const looksLikeForm = response.name === "form_message";
+  if (isPlainObject(response.params)) {
+    let candidate: Record<string, unknown> = response.params;
+    const nested = candidate.response;
+    if (typeof nested === "string") {
+      try {
+        const parsed = JSON.parse(nested);
+        if (isPlainObject(parsed)) {
+          candidate = parsed;
+        }
+      } catch {
+        // Not JSON; fall through to top-level params
+      }
+    } else if (isPlainObject(nested)) {
+      candidate = nested;
+    }
+
+    const extracted = collectStringAnswers(candidate, true);
+    if (
+      Object.keys(extracted).length > 0 &&
+      (looksLikeForm || !("id" in response.params))
+    ) {
+      return extracted;
+    }
+  }
+
+  if (looksLikeForm && response.text?.trim()) {
+    const fromBody = parseFormattedFormBodyText(response.text);
+    if (Object.keys(fromBody).length > 0) {
+      return fromBody;
+    }
+  }
+
+  return null;
+}
+
+function extractQuotedRemoteJid(
+  message: WAMessage | proto.IWebMessageInfo | proto.IMessage,
+): string | undefined {
+  const raw =
+    "key" in message || "message" in message
+      ? (message as WAMessage | proto.IWebMessageInfo).message
+      : (message as proto.IMessage);
+  const content = normalizeMessageContent(raw);
+  if (!content) return undefined;
+  const ctx =
+    content.buttonsResponseMessage?.contextInfo ??
+    content.templateButtonReplyMessage?.contextInfo ??
+    content.listResponseMessage?.contextInfo ??
+    content.interactiveResponseMessage?.contextInfo;
+  return ctx?.remoteJid ?? undefined;
+}
+
 export function normalizeInteractiveTap(
   message: WAMessage | proto.IWebMessageInfo | proto.IMessage | null | undefined,
 ): NormalizedInteractiveTap | null {
   if (!message) return null;
   const response = getInteractiveResponse(message);
   if (!response) return null;
+  const quotedRemoteJid = extractQuotedRemoteJid(message);
 
   if (response.type === "buttons" || response.type === "template") {
     if (!response.id) return null;
@@ -124,6 +261,7 @@ export function normalizeInteractiveTap(
       title: response.text,
       quotedId: response.quotedId,
       quotedParticipant: response.quotedParticipant,
+      quotedRemoteJid,
     };
   }
 
@@ -136,18 +274,28 @@ export function normalizeInteractiveTap(
       description: response.description,
       quotedId: response.quotedId,
       quotedParticipant: response.quotedParticipant,
+      quotedRemoteJid,
     };
   }
 
   if (response.type === "native_flow") {
-    if (response.answers && Object.keys(response.answers).length > 0) {
+    const answers = extractFormAnswers(response);
+    if (answers && Object.keys(answers).length > 0) {
       return {
         kind: "form",
         name: response.name,
-        answers: response.answers,
+        answers,
         quotedId: response.quotedId,
         quotedParticipant: response.quotedParticipant,
+        quotedRemoteJid,
+        ...(response.text?.trim() ? { rawText: response.text } : {}),
       };
+    }
+    if (response.name === "form_message") {
+      log.debug("Unparseable form_message interactiveResponseMessage", {
+        paramsJson: response.paramsJson,
+        text: response.text,
+      });
     }
     if (response.id) {
       return {
@@ -156,6 +304,7 @@ export function normalizeInteractiveTap(
         title: response.text,
         quotedId: response.quotedId,
         quotedParticipant: response.quotedParticipant,
+        quotedRemoteJid,
       };
     }
   }
@@ -355,33 +504,32 @@ export async function sendOfferCard(
   options: SendOfferCardOptions,
 ): Promise<WAMessage | undefined> {
   const fallback = options.fallbackText ?? options.body;
-  const buttons: NativeFlowButton[] = [];
+  const copyCode = options.copyCode?.trim() || undefined;
+  const validUrl =
+    options.url?.trim() && /^https?:\/\//i.test(options.url.trim())
+      ? options.url.trim()
+      : undefined;
 
-  if (options.copyCode?.trim()) {
-    buttons.push({
-      type: "cta_copy",
-      text: truncateLabel(
-        options.copyText || "Salin Kode / Link",
-        MAX_BUTTON_LABEL_LENGTH,
-      ),
-      code: options.copyCode.trim(),
-    });
-  }
-
-  if (options.url?.trim() && /^https?:\/\//i.test(options.url.trim())) {
-    buttons.push({
-      type: "cta_url",
-      text: truncateLabel(options.urlText || "Buka Promo", MAX_BUTTON_LABEL_LENGTH),
-      url: options.url.trim(),
-    });
-  }
-
-  if (buttons.length === 0) {
+  if (!copyCode && !validUrl) {
     return sock.sendMessage(
       jid,
       { text: fallback },
       options.quoted ? { quoted: options.quoted } : undefined,
     );
+  }
+
+  // Do NOT push cta_copy into buttons when limitedTimeOffer is set.
+  // In Baileys 7.4.0, mixing both causes patchInteractiveMessageForDevice to wrap
+  // the message in documentWithCaptionMessage on primary Android devices (device === 0),
+  // which consumer Android hides in 1:1 chats. Baileys automatically injects cta_copy
+  // for linked Web devices via toLinkedDeviceOfferMessage.
+  const buttons: NativeFlowButton[] = [];
+  if (validUrl) {
+    buttons.push({
+      type: "cta_url",
+      text: truncateLabel(options.urlText || "Buka Promo", MAX_BUTTON_LABEL_LENGTH),
+      url: validUrl,
+    });
   }
 
   let expirationTime: number | undefined;
@@ -404,10 +552,8 @@ export async function sendOfferCard(
         copyButtonFormat: "auto",
         limitedTimeOffer: {
           text: truncateLabel(options.offerTitle, 60),
-          ...(options.copyCode?.trim() ? { copyCode: options.copyCode.trim() } : {}),
-          ...(options.url?.trim() && /^https?:\/\//i.test(options.url.trim())
-            ? { url: options.url.trim() }
-            : {}),
+          ...(copyCode ? { copyCode } : {}),
+          ...(validUrl ? { url: validUrl } : {}),
           ...(expirationTime ? { expirationTime } : {}),
         },
       },

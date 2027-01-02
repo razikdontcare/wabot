@@ -11,7 +11,12 @@ import { AIResponseService } from "../src/domain/services/AIResponseService.js";
 import type { UserPreference } from "../src/domain/services/UserPreferenceService.js";
 import {
   AskAICommand,
+  AI_IDLE_TIMEOUT_MS,
+  DEEP_RESEARCH_TIMEOUT_MS,
+  DOCUMENT_READ_TIMEOUT_MS,
+  NORMAL_TIMEOUT_MS,
   clearActiveAIRunsForTests,
+  createActivityTimeout,
 } from "../src/app/commands/AskAICommand.js";
 import {
   clearTrackedAIMessagesForTests,
@@ -583,5 +588,87 @@ describe("AskAICommand UX & Streaming", () => {
     const calls = mockSock.sendMessage.mock.calls;
     expect(calls.some((c: any) => c[1]?.text?.includes("rate limit"))).toBe(true);
     expect(calls.some((c: any) => c[1]?.react?.text === "❌")).toBe(true);
+  });
+});
+
+describe("createActivityTimeout & AI timeout defaults", () => {
+  it("exports extended timeout defaults", () => {
+    expect(NORMAL_TIMEOUT_MS).toBeGreaterThanOrEqual(420_000);
+    expect(DEEP_RESEARCH_TIMEOUT_MS).toBeGreaterThanOrEqual(600_000);
+    expect(AI_IDLE_TIMEOUT_MS).toBeGreaterThanOrEqual(180_000);
+    expect(DOCUMENT_READ_TIMEOUT_MS).toBeGreaterThanOrEqual(300_000);
+  });
+
+  it("resets idle timer on touch() so active work outlives idleTimeoutMs", async () => {
+    const watchdog = createActivityTimeout({
+      idleTimeoutMs: 60,
+      maxTotalTimeoutMs: 500,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+      watchdog.touch();
+      await new Promise((r) => setTimeout(r, 35));
+      watchdog.touch();
+      await new Promise((r) => setTimeout(r, 35));
+      expect(watchdog.signal.aborted).toBe(false);
+    } finally {
+      watchdog.dispose();
+    }
+  });
+
+  it("aborts with TimeoutError when idle with no touch()", async () => {
+    const watchdog = createActivityTimeout({
+      idleTimeoutMs: 40,
+      maxTotalTimeoutMs: 500,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      expect(watchdog.signal.aborted).toBe(true);
+      expect((watchdog.signal.reason as Error)?.name).toBe("TimeoutError");
+      expect((watchdog.signal.reason as Error)?.message).toContain("idle timeout");
+    } finally {
+      watchdog.dispose();
+    }
+  });
+
+  it("enforces maxTotalTimeoutMs even when touch() is called repeatedly", async () => {
+    const watchdog = createActivityTimeout({
+      idleTimeoutMs: 100,
+      maxTotalTimeoutMs: 80,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      watchdog.touch();
+      await new Promise((r) => setTimeout(r, 30));
+      watchdog.touch();
+      await new Promise((r) => setTimeout(r, 60));
+      expect(watchdog.signal.aborted).toBe(true);
+      expect((watchdog.signal.reason as Error)?.name).toBe("TimeoutError");
+      expect((watchdog.signal.reason as Error)?.message).toContain("total timeout");
+    } finally {
+      watchdog.dispose();
+    }
+  });
+
+  it("propagates parentSignal abort and stops timers after dispose()", async () => {
+    const parent = new AbortController();
+    const watchdog = createActivityTimeout({
+      idleTimeoutMs: 500,
+      maxTotalTimeoutMs: 1_000,
+      parentSignal: parent.signal,
+    });
+    const customReason = new Error("user cancelled");
+    parent.abort(customReason);
+    expect(watchdog.signal.aborted).toBe(true);
+    expect(watchdog.signal.reason).toBe(customReason);
+    watchdog.dispose();
+
+    const disposed = createActivityTimeout({
+      idleTimeoutMs: 30,
+      maxTotalTimeoutMs: 60,
+    });
+    disposed.dispose();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(disposed.signal.aborted).toBe(false);
   });
 });

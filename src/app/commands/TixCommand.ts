@@ -957,13 +957,7 @@ Judul film lebih dari satu kata bisa diapit tanda kutip: _"avengers endgame"_.
     sock: WebSocketInfo,
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
-    registerPendingForm({
-      kind: "tix_search",
-      jid,
-      userIds: getEffectiveUserIds(user, msg),
-    });
-
-    await sendInteractiveForm(sock, jid, {
+    const sent = await sendInteractiveForm(sock, jid, {
       title: "🎬 Cari Jadwal Bioskop TIX",
       body: "Pilih kota, kategori info, dan tanggal tayang lewat form interaktif di bawah:",
       footer: `${BotConfig.name} • TIX`,
@@ -1017,6 +1011,14 @@ Judul film lebih dari satu kata bisa diapit tanda kutip: _"avengers endgame"_.
           },
         ],
       },
+    });
+
+    registerPendingForm({
+      kind: "tix_search",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+      messageId: sent?.key?.id ?? undefined,
+      allowAnyGroupMember: jid.endsWith("@g.us"),
     });
   }
 }

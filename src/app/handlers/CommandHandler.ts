@@ -83,6 +83,42 @@ import type {
   RuntimeCommandInfo,
 } from "../../domain/services/CommandRegistryService.js";
 
+export function isInteractiveMenuOpener(command: string, args: string[]): boolean {
+  const first = (args[0] ?? "").toLowerCase();
+  switch (command) {
+    case "downloader":
+      return args.length === 0 || first === "form" || first === "pick" || first === "help";
+    case "audiofx":
+      return args.length === 0 || first === "help" || first === "list";
+    case "cekresi":
+      return args.length === 0 || first === "form";
+    case "kurs":
+      return args.length === 0 || first === "form";
+    case "tix":
+      return first === "form" || first === "dekat";
+    case "remind":
+      return first === "form" || first === "list";
+    case "rpg":
+      return (
+        first === "form" ||
+        first === "status" ||
+        first === "tas" ||
+        first === "peta" ||
+        first === "jurnal"
+      );
+    case "pdf":
+      return first === "start" || first === "status" || first === "cancel";
+    case "stickerpack":
+      return first === "create" || first === "status" || first === "cancel";
+    case "rps":
+      return first === "start" || first === "join";
+    case "hangman":
+      return first === "status" || first === "leave" || first === "stop";
+    default:
+      return false;
+  }
+}
+
 export class CommandHandler {
   private registry: CommandRegistry | null = null;
   private readonly registryPromise: Promise<CommandRegistry>;
@@ -142,6 +178,7 @@ export class CommandHandler {
     user: string,
     sock: WebSocketInfo,
     msg: proto.IWebMessageInfo,
+    options?: { bypassCooldown?: boolean },
   ): Promise<void> {
     try {
       // Ensure initialization is complete before processing commands
@@ -223,7 +260,10 @@ export class CommandHandler {
 
         // Cooldown check - VIP users bypass cooldown only if explicitly enabled
         const shouldCheckCooldown =
-          commandInfo.cooldown && !(isVIP && vipBypassCooldown);
+          !options?.bypassCooldown &&
+          !isInteractiveMenuOpener(actualCommand, args) &&
+          commandInfo.cooldown &&
+          !(isVIP && vipBypassCooldown);
 
         if (shouldCheckCooldown) {
           const cooldownTime = commandInfo.cooldown!;

@@ -22,7 +22,7 @@ export function extractFirstUrl(text: string): string | null {
 
 export async function extractWebArticle(url: string, options: WebFetchOptions = {}): Promise<ReadingSource> {
   let article: ReadingSource | undefined;
-  const result = await web_fetch(url, { timeout: 15_000, ...options }, ({ title, content, url: finalUrl }) => {
+  const result = await web_fetch(url, { timeout: 30_000, ...options }, ({ title, content, url: finalUrl }) => {
     if (content.length < 80) throw new Error("Artikel terlalu singkat atau membutuhkan JavaScript.");
     article = createSource(title + " — " + finalUrl, [content]);
   });
