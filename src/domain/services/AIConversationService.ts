@@ -1,4 +1,5 @@
 import { generateText } from "ai";
+import { clearSources } from "../../shared/utils/readingSources.js";
 import { Collection } from "mongodb";
 import { BotConfig, log } from "../../infrastructure/config/config.js";
 import {
@@ -140,6 +141,7 @@ export class AIConversationService {
   }
 
   async endSession(sessionKey: string): Promise<boolean> {
+    clearSources(sessionKey);
     const hadSession = this.sessions.has(sessionKey);
     this.sessions.delete(sessionKey);
     this.summarizingKeys.delete(sessionKey);
@@ -373,6 +375,7 @@ export class AIConversationService {
     }
 
     for (const sessionKey of expiredSessions) {
+      clearSources(sessionKey);
       this.sessions.delete(sessionKey);
     }
 

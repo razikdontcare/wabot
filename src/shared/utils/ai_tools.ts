@@ -15,7 +15,7 @@ import ipaddr from "ipaddr.js";
 import robotsParser from "robots-parser";
 import NodeCache from "node-cache";
 import { parse } from "node-html-parser";
-import { NodeHtmlMarkdown } from "node-html-markdown";
+import { extractArticle, type Article } from "./articleExtractor.js";
 import iconv from "iconv-lite";
 import { tavily } from "@tavily/core";
 import { Exa } from "exa-js";
@@ -293,7 +293,7 @@ async function checkRobotsTxt(
   if (!robots) {
     try {
       const fetchOptions: RequestInit & { timeout?: number } = {
-        redirect: "follow",
+        redirect: "manual",
         timeout: 5000,
       };
       const res = await fetch(robotsUrl, fetchOptions);
@@ -334,6 +334,7 @@ export interface WebFetchOptions {
 export async function web_fetch(
   url: string,
   options: WebFetchOptions = {},
+  onArticle?: (article: Article) => void,
 ): Promise<string> {
   const {
     method = "GET",
@@ -351,7 +352,7 @@ export async function web_fetch(
 
   // Check TTL Cache for GET requests
   const cacheKey = `GET:${currentUrl}`;
-  if (method.toUpperCase() === "GET") {
+  if (!onArticle && method.toUpperCase() === "GET") {
     const cached = responseCache.get<string>(cacheKey);
     if (cached) {
       return `[CACHE HIT]\n${cached}`;
@@ -368,6 +369,10 @@ export async function web_fetch(
         urlObj = new URL(currentUrl);
       } catch (e) {
         throw new Error(`Invalid URL: ${currentUrl}`);
+      }
+
+      if (!["https:", "http:"].includes(urlObj.protocol)) {
+        throw new Error("Hanya URL HTTP atau HTTPS yang didukung.");
       }
 
       // Domain Allow/Block checks
@@ -468,6 +473,10 @@ export async function web_fetch(
               chunks.push(value);
               size += value.length;
               if (size > MAX_SIZE) {
+                if (onArticle) {
+                  await reader.cancel();
+                  throw new Error("Ukuran artikel melebihi 5 MB.");
+                }
                 log.warn(`Response exceeded 5MB size cap. Truncating stream.`);
                 await reader.cancel();
                 break;
@@ -518,6 +527,14 @@ export async function web_fetch(
         }
         if (method.toUpperCase() === "GET") responseCache.set(cacheKey, result);
         return result;
+      }
+
+      const article = contentType.includes("text/plain")
+        ? { url: currentUrl, title: currentUrl, content: text.trim() }
+        : await extractArticle(text, currentUrl);
+      if (onArticle) {
+        onArticle(article);
+        return article.content;
       }
 
       // HTML Parsing and Markdown Conversion
@@ -576,8 +593,9 @@ export async function web_fetch(
         .forEach((el) => el.remove());
 
       // Convert to Markdown
-      const nhm = new NodeHtmlMarkdown();
-      let markdown = nhm.translate(root.innerHTML);
+      let markdown = article.content;
+      if (article.title) metadata["Title"] = article.title;
+      metadata["URL"] = currentUrl;
 
       // Token budget truncation (20k chars)
       if (markdown.length > 20000) {

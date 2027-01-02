@@ -6,6 +6,13 @@ import { WebSocketInfo } from "../../shared/types/types.js";
 import { getAllRegisteredGroupJids } from "../../app/commands/RegisterGroupCommand.js";
 import { VIPService } from "../../domain/services/VIPService.js";
 import { ReminderService } from "../../domain/services/ReminderService.js";
+import { UserPreferenceService } from "../../domain/services/UserPreferenceService.js";
+import { generateNexaReunion } from "../../domain/services/NexaReunion.js";
+import {
+  AIConversationService,
+  buildConversationSessionKey,
+} from "../../domain/services/AIConversationService.js";
+import { trackAIMessageId } from "../../shared/utils/aiReplyTracker.js";
 import {
   FreeGamesService,
   GamerPowerGiveaway,
@@ -24,6 +31,7 @@ let isFreeGamesSchedulerInitialized = false;
 let isGempaSchedulerInitialized = false;
 let isVIPCleanupSchedulerInitialized = false;
 let isReminderSchedulerInitialized = false;
+let isNexaSchedulerInitialized = false;
 let isDailyMorningSchedulerInitialized = false;
 
 // Helper to get the current active socket from the global BotClient instance
@@ -83,6 +91,65 @@ export async function scheduleVIPCleanup() {
       log.error("Error in VIP cleanup task:", error);
     }
   });
+}
+
+export function scheduleNexaFollowUps(): void {
+  if (isNexaSchedulerInitialized) return;
+  isNexaSchedulerInitialized = true;
+  let running = false;
+  cron.schedule("*/15 9-20 * * *", async () => {
+    if (running || !getCurrentSocket()?.ws.isOpen) return;
+    running = true;
+    try {
+      const service = new UserPreferenceService(await getMongoClient());
+      await service.discardExpiredNexaFollowUps(new Date());
+      for (let i = 0; i < 25; i++) {
+        const sock = getCurrentSocket();
+        if (!sock?.ws.isOpen) break;
+        const claimedAt = new Date();
+        const next = await service.claimNexaFollowUp(claimedAt);
+        if (!next?.nexaFollowUp) break;
+        const { user, nexaFollowUp } = next;
+        const text = nexaFollowUp.reunion
+          ? await generateNexaReunion(nexaFollowUp, next.aiModelPreference)
+              .catch((error) => {
+                log.warn("Failed to generate Nexa reunion:", error);
+                return undefined;
+              })
+          : nexaFollowUp.text;
+        // A new chat may have cancelled or replaced the greeting during generation.
+        if (!(await service.consumeNexaFollowUp(user, claimedAt))) continue;
+        const liveSocket = getCurrentSocket();
+        if (!text || !liveSocket?.ws.isOpen) {
+          await service.retryNexaFollowUp(next, claimedAt);
+          continue;
+        }
+        const sent = await liveSocket.sendMessage(user, { text })
+          .catch((error) => {
+            log.error("Failed to deliver Nexa follow-up:", error);
+            return undefined;
+          });
+        if (!sent) {
+          await service.retryNexaFollowUp(next, claimedAt);
+          continue;
+        }
+        trackAIMessageId(sent.key.id);
+        try {
+          await AIConversationService.getInstance().addMessage(
+            buildConversationSessionKey(user, user),
+            "assistant",
+            text,
+          );
+        } catch (error) {
+          log.error("Failed to record Nexa follow-up:", error);
+        }
+      }
+    } catch (error) {
+      log.error("Failed to check Nexa follow-ups:", error);
+    } finally {
+      running = false;
+    }
+  }, { timezone: "Asia/Jakarta" });
 }
 
 // Reminder checker: Runs every minute to check and send due reminders

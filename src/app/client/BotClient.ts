@@ -378,6 +378,7 @@ export class BotClient {
           const {
             scheduleVIPCleanup,
             scheduleReminderCheck,
+            scheduleNexaFollowUps,
             scheduleFreeGamesNotification,
             scheduleGempaNotification,
           } = await import("../../infrastructure/config/scheduler.js");
@@ -386,6 +387,7 @@ export class BotClient {
 
           // Initialize reminder checker
           scheduleReminderCheck();
+          scheduleNexaFollowUps();
           log.info("Reminder checker initialized");
 
           // Initialize free games notifier
