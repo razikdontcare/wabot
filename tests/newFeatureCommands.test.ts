@@ -54,7 +54,9 @@ import {
 import { createNativeFeatureTools } from "../src/shared/utils/ai_feature_tools.js";
 import {
   clearPushNameCacheForTests,
+  getCachedPushName,
   rememberPushName,
+  resolveMentionMap,
   resolveSenderDisplayName,
 } from "../src/shared/utils/pushNameStore.js";
 import type { WebSocketInfo } from "../src/shared/types/types.js";
@@ -522,5 +524,91 @@ describe("pushNameStore (!qc display name resolution)", () => {
     });
 
     expect(resolved).toBe("Sinta");
+  });
+
+  test("checks LID cache first before calling lidMapping.getPNForLID, and bridges when LID misses", async () => {
+    clearPushNameCacheForTests();
+    let lidLookupCalls = 0;
+
+    rememberPushName(["111111@lid"], "Budi LID");
+    const fakeSock = {
+      user: { id: "628000@s.whatsapp.net" },
+      signalRepository: {
+        lidMapping: {
+          getPNForLID: async (lid: string) => {
+            lidLookupCalls++;
+            if (lid.startsWith("222222")) return "628555555@s.whatsapp.net";
+            return null;
+          },
+        },
+      },
+      groupMetadata: async () => ({ participants: [] }),
+    } as unknown as WebSocketInfo;
+
+    // Direct LID hit must not call getPNForLID
+    expect(
+      await resolveSenderDisplayName({
+        targetJid: "111111@lid",
+        chatJid: "120363@g.us",
+        currentUserJid: "628999@s.whatsapp.net",
+        currentMsg: { key: {} },
+        sock: fakeSock,
+      }),
+    ).toBe("Budi LID");
+    expect(lidLookupCalls).toBe(0);
+
+    // Cache miss on LID bridges to cached PN via local lidMapping and warms LID cache
+    rememberPushName(["628555555@s.whatsapp.net"], "Dewi PN");
+    expect(
+      await resolveSenderDisplayName({
+        targetJid: "222222@lid",
+        chatJid: "120363@g.us",
+        currentUserJid: "628999@s.whatsapp.net",
+        currentMsg: { key: {} },
+        sock: fakeSock,
+      }),
+    ).toBe("Dewi PN");
+    expect(lidLookupCalls).toBe(1);
+    expect(getCachedPushName(["222222@lid"])).toBe("Dewi PN");
+  });
+
+  test("resolveMentionMap fetches groupMetadata at most once and identifies bot vs non-bot", async () => {
+    clearPushNameCacheForTests();
+    let metaCalls = 0;
+    rememberPushName(["628111@s.whatsapp.net"], "Andi");
+
+    const fakeSock = {
+      user: { id: "628000@s.whatsapp.net", lid: "999999@lid" },
+      groupMetadata: async () => {
+        metaCalls++;
+        return {
+          participants: [
+            { id: "333333@lid", phoneNumber: "628111@s.whatsapp.net" },
+            { id: "444444@lid", notify: "Citra" },
+          ],
+        };
+      },
+    } as unknown as WebSocketInfo;
+
+    const map = await resolveMentionMap({
+      mentionedJids: ["999999@lid", "333333@lid", "444444@lid", "333333:2@lid"],
+      chatJid: "120363@g.us",
+      currentUserJid: "628999@s.whatsapp.net",
+      currentMsg: { key: {} },
+      sock: fakeSock,
+    });
+
+    expect(metaCalls).toBe(1);
+    expect(map.get("999999")?.isBot).toBe(true);
+    expect(map.get("333333")).toMatchObject({
+      displayName: "Andi",
+      isBot: false,
+      isResolved: true,
+    });
+    expect(map.get("444444")).toMatchObject({
+      displayName: "Citra",
+      isBot: false,
+      isResolved: true,
+    });
   });
 });

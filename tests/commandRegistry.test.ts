@@ -213,4 +213,56 @@ describe("CommandRegistryService", () => {
       registry.create({ name: "halo", description: "x", response: "x" }, "api"),
     ).rejects.toBeInstanceOf(CommandStoreUnavailableError);
   });
+
+  it("loads built-in command files only once even after cache TTL expires", async () => {
+    let loadCalls = 0;
+    const registry = new CommandRegistryService(
+      new MemoryStore(),
+      async () => {
+        loadCalls++;
+        return builtins;
+      },
+      { cacheTtlMs: 10 },
+    );
+    await registry.initialize();
+    expect(loadCalls).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 25));
+    registry.getSync("search");
+    registry.listSync();
+    await registry.create({ name: "ping2", description: "p", response: "pong" }, "api");
+    await new Promise((r) => setTimeout(r, 25));
+    registry.getSync("ping2");
+    expect(loadCalls).toBe(1);
+
+    await registry.reloadBuiltins();
+    expect(loadCalls).toBe(2);
+  });
+
+  it("upsertBuiltin replaces only the targeted built-in and preserves overrides", async () => {
+    let loadCalls = 0;
+    const registry = new CommandRegistryService(new MemoryStore(), async () => {
+      loadCalls++;
+      return builtins;
+    });
+    await registry.initialize();
+    await registry.updateBuiltin("search", { enabled: false, disabledReason: "maint" }, "api");
+
+    class NewSearchCmd {}
+    const updated = await registry.upsertBuiltin(
+      builtin({
+        description: "Cari web v2",
+        aliases: ["ws", "cari"],
+        commandClass: NewSearchCmd as never,
+      }),
+      "search",
+    );
+
+    expect(loadCalls).toBe(1);
+    expect(updated.description).toBe("Cari web v2");
+    expect(updated.commandClass).toBe(NewSearchCmd as never);
+    expect(updated.enabled).toBe(false);
+    expect(updated.disabledReason).toBe("maint");
+    expect(registry.getSync("help")?.name).toBe("help");
+  });
 });

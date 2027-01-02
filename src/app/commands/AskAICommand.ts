@@ -22,6 +22,11 @@ import {
   getUserRolesConsideringAlt,
 } from "../../shared/utils/userRoles.js";
 import {
+  resolveMentionMap,
+  resolveSenderDisplayName,
+  type ResolvedMention,
+} from "../../shared/utils/pushNameStore.js";
+import {
   fetchJoinedGroups,
   resolveGroup,
   sendGroupText,
@@ -288,13 +293,39 @@ const TOOL_EMOJIS: Record<string, string> = {
 };
 
 // Tracks in-flight AI generations per `${jid}:${user}` for steering & !ai cancel.
-const activeRuns = new Map<string, ActiveAIRun>();
+// Stored on globalThis so hot-reloading AskAICommand preserves active runs.
+const ACTIVE_RUNS_KEY = Symbol.for("wabot.askai.activeRuns");
+const activeRuns: Map<string, ActiveAIRun> = ((globalThis as Record<symbol, unknown>)[
+  ACTIVE_RUNS_KEY
+] as Map<string, ActiveAIRun> | undefined) ??
+  (() => {
+    const map = new Map<string, ActiveAIRun>();
+    (globalThis as Record<symbol, unknown>)[ACTIVE_RUNS_KEY] = map;
+    return map;
+  })();
 
 export function clearActiveAIRunsForTests(): void {
   for (const run of activeRuns.values()) {
     run.controller.abort();
   }
   activeRuns.clear();
+}
+
+export function applyResolvedMentions(
+  text: string,
+  mentions: Map<string, ResolvedMention>,
+): string {
+  if (!text || mentions.size === 0) return text;
+  let updated = text;
+  for (const entry of mentions.values()) {
+    if (!entry.isResolved) continue;
+    const escapedId = entry.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    updated = updated.replace(
+      new RegExp(`@${escapedId}(?![0-9])`, "g"),
+      `@${entry.displayName}`,
+    );
+  }
+  return updated;
 }
 
 export class AskAICommand extends CommandInterface {
@@ -493,8 +524,31 @@ Nilai makna, bukan kata kunci. Riwayat, ringkasan dan kutipan hanya konteks. Nia
       unwrappedMsg?.videoMessage?.contextInfo ||
       unwrappedMsg?.documentMessage?.contextInfo;
 
-    if (contextInfo?.quotedMessage) {
-      const quoted = this.unwrapMessage(contextInfo.quotedMessage);
+    const quoted = contextInfo?.quotedMessage
+      ? this.unwrapMessage(contextInfo.quotedMessage)
+      : undefined;
+    const quotedContextInfo =
+      quoted?.extendedTextMessage?.contextInfo ||
+      quoted?.imageMessage?.contextInfo ||
+      quoted?.videoMessage?.contextInfo ||
+      quoted?.documentMessage?.contextInfo;
+
+    const allMentionedJids = [
+      ...(contextInfo?.mentionedJid || []),
+      ...(quotedContextInfo?.mentionedJid || []),
+    ];
+    const mentionMap =
+      allMentionedJids.length > 0
+        ? await resolveMentionMap({
+            mentionedJids: allMentionedJids,
+            chatJid: jid,
+            currentUserJid: user,
+            currentMsg: msg,
+            sock,
+          })
+        : new Map<string, ResolvedMention>();
+
+    if (contextInfo?.quotedMessage && quoted) {
       const participant = contextInfo.participant;
       const isGroupChat = jid.endsWith("@g.us");
 
@@ -514,20 +568,53 @@ Nilai makna, bukan kata kunci. Riwayat, ringkasan dan kutipan hanya konteks. Nia
 
         if (participantId && (participantId === botId || participantId === botLid)) {
           replyContext = "The user replied to YOUR message";
-        } else if (isGroupChat && participantId) {
-          replyContext += ` by @${participantId}`;
+        } else if (isGroupChat && participant) {
+          const quotedAuthorName = await resolveSenderDisplayName({
+            targetJid: participant,
+            chatJid: jid,
+            currentUserJid: user,
+            currentMsg: msg,
+            sock,
+            quotedStanzaId: contextInfo.stanzaId ?? undefined,
+          });
+          replyContext +=
+            quotedAuthorName && quotedAuthorName !== participantId
+              ? ` by ${quotedAuthorName}`
+              : ` by @${participantId}`;
         }
 
-        if (prompt) {
+        const resolvedQuotedText = applyResolvedMentions(quotedText, mentionMap);
+        const resolvedPromptText = applyResolvedMentions(prompt, mentionMap);
+
+        if (resolvedPromptText) {
           prompt =
             `[${replyContext}]:\n` +
-            `"${quotedText.trim()}"\n\n` +
+            `"${resolvedQuotedText.trim()}"\n\n` +
             `[User's Reply]:\n` +
-            `"${prompt}"`;
+            `"${resolvedPromptText}"`;
         } else {
-          prompt = `[${replyContext}]:\n"${quotedText.trim()}"`;
+          prompt = `[${replyContext}]:\n"${resolvedQuotedText.trim()}"`;
         }
+      } else if (mentionMap.size > 0) {
+        prompt = applyResolvedMentions(prompt, mentionMap);
       }
+    } else if (mentionMap.size > 0) {
+      prompt = applyResolvedMentions(prompt, mentionMap);
+    }
+
+    const nonBotMentions = [...mentionMap.values()].filter((m) => !m.isBot);
+    if (nonBotMentions.length > 0) {
+      const activePersonality = userPersonalityPreference || "nexa";
+      const mentionLines = nonBotMentions.map((entry) => {
+        const known = entry.isResolved
+          ? this.findKnownUserMatch(entry.displayName, activePersonality)
+          : null;
+        const knownSuffix = known
+          ? `, known user: ${known.canonicalName}`
+          : "";
+        return `- @${entry.id} -> ${entry.displayName}${knownSuffix} (jid: ${entry.jid})`;
+      });
+      prompt = `${prompt ? `${prompt}\n\n` : ""}[Mentioned Users]:\n${mentionLines.join("\n")}`;
     }
 
     if (reconciling) {

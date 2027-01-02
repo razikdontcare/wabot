@@ -52,6 +52,12 @@ function registry(info: RuntimeCommandInfo | undefined): CommandRegistry {
     resetBuiltin: async () => {
       throw new Error("not used");
     },
+    upsertBuiltin: async () => {
+      throw new Error("not used");
+    },
+    reloadBuiltins: async () => {
+      throw new Error("not used");
+    },
   };
 }
 

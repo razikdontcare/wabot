@@ -13,11 +13,18 @@ import {buildMediaMessageContent} from '../../shared/utils/mediaHelper.js';
 import {sendListMessage} from '../../shared/utils/interactiveHelper.js';
 
 const YTS_CHAT_CACHE_TTL_SECONDS = 10 * 60;
-const latestChatYtsResults = new NodeCache({
-    stdTTL: YTS_CHAT_CACHE_TTL_SECONDS,
-    checkperiod: 60,
-    useClones: false,
-});
+const YTS_CHAT_CACHE_KEY = Symbol.for('wabot.yts.latestChatResults');
+const latestChatYtsResults: NodeCache =
+    ((globalThis as Record<symbol, unknown>)[YTS_CHAT_CACHE_KEY] as NodeCache | undefined) ??
+    (() => {
+        const cache = new NodeCache({
+            stdTTL: YTS_CHAT_CACHE_TTL_SECONDS,
+            checkperiod: 60,
+            useClones: false,
+        });
+        (globalThis as Record<symbol, unknown>)[YTS_CHAT_CACHE_KEY] = cache;
+        return cache;
+    })();
 
 export function clearYtsChatCacheForTests(): void {
     latestChatYtsResults.flushAll();

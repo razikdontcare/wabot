@@ -12,7 +12,7 @@ export function getCommandRegistry(): Promise<CommandRegistry> {
   registryPromise ??= (async () => {
     const registry = new CommandRegistryService(
       new MongoCommandStore(),
-      () => loadBuiltinCommands(),
+      (options) => loadBuiltinCommands(undefined, options),
     );
     await registry.initialize();
     return registry;

@@ -17,6 +17,7 @@
  * curl -u admin:admin123 http://localhost:5000/api/status
  */
 
+import { timingSafeEqual } from "crypto";
 import { Hono, type Context } from "hono";
 import { serve } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
@@ -229,8 +230,30 @@ export function createApiApp(options?: CreateApiAppOptions): Hono {
   const password = options?.password ?? process.env.API_PASSWORD ?? "admin123";
   const authMiddleware = basicAuth({ username, password });
 
-  // Apply basic auth middleware to all API and admin routes
-  app.use("/api/*", authMiddleware);
+  // Apply basic auth middleware to all API and admin routes.
+  // Allow an optional dedicated COMMAND_PATCH_TOKEN (Bearer) exclusively on
+  // the zero-downtime command hot-patch/reload endpoints for CI/CLI scripts.
+  const hotPatchPaths = new Set([
+    "/api/commands/hot-patch",
+    "/api/commands/reload",
+  ]);
+  app.use("/api/*", async (c, next) => {
+    const patchToken = process.env.COMMAND_PATCH_TOKEN?.trim();
+    if (patchToken && hotPatchPaths.has(c.req.path)) {
+      const authHeader = c.req.header("authorization") || "";
+      if (authHeader.startsWith("Bearer ")) {
+        const provided = authHeader.slice(7).trim();
+        const a = Buffer.from(provided, "utf-8");
+        const b = Buffer.from(patchToken, "utf-8");
+        if (a.length === b.length && timingSafeEqual(a, b)) {
+          await next();
+          return;
+        }
+        return c.text("Unauthorized", 401);
+      }
+    }
+    return authMiddleware(c, next);
+  });
   app.use("/admin", authMiddleware);
   app.use("/admin/*", authMiddleware);
 

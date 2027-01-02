@@ -271,6 +271,8 @@ describe("Interactive UI batch 2 (8 commands)", () => {
       updateBuiltin: async () => { throw new Error("unused"); },
       removeCustom: async () => {},
       resetBuiltin: async () => { throw new Error("unused"); },
+      upsertBuiltin: async () => { throw new Error("unused"); },
+      reloadBuiltins: async () => { throw new Error("unused"); },
     };
     const handler = new CommandHandler(
       { getSession: async () => null } as never,
@@ -337,6 +339,8 @@ describe("Interactive UI batch 2 (8 commands)", () => {
       updateBuiltin: async () => { throw new Error("unused"); },
       removeCustom: async () => {},
       resetBuiltin: async () => { throw new Error("unused"); },
+      upsertBuiltin: async () => { throw new Error("unused"); },
+      reloadBuiltins: async () => { throw new Error("unused"); },
     };
 
     const handler = new CommandHandler(

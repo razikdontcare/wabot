@@ -18,20 +18,6 @@ export const PERSONALITY_PROMPT_FILES: Record<string, string> = {};
 // Array of valid personalities loaded
 export const AI_PERSONALITIES: string[] = [];
 
-// Auto-load personalities from file system
-try {
-  const files = readdirSync(PROMPTS_DIR);
-  for (const file of files) {
-    if (file.endsWith("-system-prompt.md")) {
-      const personalityKey = file.replace("-system-prompt.md", "");
-      PERSONALITY_PROMPT_FILES[personalityKey] = file;
-      AI_PERSONALITIES.push(personalityKey);
-    }
-  }
-} catch (error) {
-  console.error("Failed to load AI personality prompts from directory:", error);
-}
-
 interface PromptContext {
   groupContext?: string;
   currentDate?: string;
@@ -47,6 +33,32 @@ export interface KnownUserEntry {
 
 const DEFAULT_AI_PERSONALITY: AIPersonality = "nexa";
 const knownUsersCache = new Map<string, KnownUserEntry[]>();
+
+// Auto-load personalities from file system
+export function reloadPromptCatalog(): string[] {
+  knownUsersCache.clear();
+  for (const key of Object.keys(PERSONALITY_PROMPT_FILES)) {
+    delete PERSONALITY_PROMPT_FILES[key];
+  }
+  AI_PERSONALITIES.length = 0;
+
+  try {
+    const files = readdirSync(PROMPTS_DIR);
+    for (const file of files) {
+      if (file.endsWith("-system-prompt.md")) {
+        const personalityKey = file.replace("-system-prompt.md", "");
+        PERSONALITY_PROMPT_FILES[personalityKey] = file;
+        AI_PERSONALITIES.push(personalityKey);
+      }
+    }
+  } catch (error) {
+    console.error("Failed to load AI personality prompts from directory:", error);
+  }
+
+  return [...AI_PERSONALITIES];
+}
+
+reloadPromptCatalog();
 
 /**
  * Loads and parses a prompt template from a markdown file
