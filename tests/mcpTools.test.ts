@@ -6,6 +6,7 @@ import {
   resetMcpStateForTests,
 } from "../src/infrastructure/mcp/McpToolService.js";
 import {
+  isPosePrimaryChat,
   MCP_SERVERS,
   resolvePoseAccessLevel,
   type McpServerDefinition,
@@ -131,6 +132,58 @@ describe("Pose MCP access", () => {
 
     delete process.env.POSE_MCP_RO;
     expect(await grant(WORKER)).toBeNull();
+  });
+
+  it("marks POSE_WORKER_GROUP_JID and POSE_ADMIN_JID DMs as primary PoseOS workspaces", async () => {
+    expect(
+      isPosePrimaryChat({ chatJid: WORKER_GROUP, resolvedLevel: "worker" }),
+    ).toBe(true);
+    expect(
+      isPosePrimaryChat({ chatJid: WORKER_GROUP, resolvedLevel: "admin" }),
+    ).toBe(true);
+    expect(isPosePrimaryChat({ chatJid: ADMIN, resolvedLevel: "admin" })).toBe(
+      true,
+    );
+    expect(
+      isPosePrimaryChat({ chatJid: ADMIN_LID, resolvedLevel: "admin" }),
+    ).toBe(true);
+    expect(
+      isPosePrimaryChat({ chatJid: WORKER, resolvedLevel: "worker" }),
+    ).toBe(false);
+    expect(
+      isPosePrimaryChat({ chatJid: OTHER_GROUP, resolvedLevel: "admin" }),
+    ).toBe(false);
+    expect(isPosePrimaryChat({ chatJid: WORKER_GROUP, resolvedLevel: null })).toBe(
+      false,
+    );
+
+    const pose = MCP_SERVERS.find((server) => server.id === "pose")!;
+    const adminDmGrant = await pose.resolveAccess({
+      chatJid: ADMIN,
+      senderIds: [ADMIN],
+      isBotAdmin: true,
+      sock: createSock().sock,
+    });
+    expect(adminDmGrant?.isPrimary).toBe(true);
+    expect(adminDmGrant?.guidance).toContain("default operational system");
+
+    const workerGroupGrant = await pose.resolveAccess({
+      chatJid: WORKER_GROUP,
+      senderIds: [WORKER_LID],
+      isBotAdmin: false,
+      sock: createSock().sock,
+    });
+    expect(workerGroupGrant?.isPrimary).toBe(true);
+    expect(workerGroupGrant?.guidance).toContain("official PoseOS worker workspace");
+
+    const workerDmGrant = await pose.resolveAccess({
+      chatJid: WORKER,
+      senderIds: [WORKER],
+      isBotAdmin: false,
+      sock: createSock().sock,
+    });
+    expect(workerDmGrant?.isPrimary).toBe(false);
+    expect(workerDmGrant?.guidance).not.toContain("official PoseOS worker workspace");
   });
 });
 
@@ -395,5 +448,48 @@ describe("MCP tools", () => {
     expect(offered[1]).toContain("pose_list_orders");
     expect(calls.map(({ name }) => name)).toEqual(["list_orders"]);
     expect(result.text).toBe("selesai");
+  });
+
+  it("renders a primary workspace catalog and orders primary servers first", async () => {
+    const result = await loadMcpTools(
+      {
+        chatJid: ADMIN,
+        senderIds: [ADMIN],
+        isBotAdmin: true,
+        sock: createSock().sock,
+        sessionKey: "primary:test",
+      },
+      [
+        {
+          id: "rpanel",
+          name: "RPanel",
+          url: `http://127.0.0.1:${http.port}/mcp`,
+          resolveAccess: async () => ({
+            level: "admin",
+            token: "ro-token",
+            guidance: "Secondary guidance.",
+          }),
+        },
+        {
+          id: "pose",
+          name: "PoseOS",
+          url: `http://127.0.0.1:${http.port}/mcp`,
+          resolveAccess: async () => ({
+            level: "admin",
+            token: "fa-token",
+            isPrimary: true,
+            guidance: "Primary PoseOS guidance.",
+          }),
+        },
+      ],
+    );
+
+    const poseIndex = result.instructions.indexOf("### PRIMARY WORKSPACE: PoseOS (MCP)");
+    const panelIndex = result.instructions.indexOf("### RPanel (MCP)");
+    expect(poseIndex).toBeGreaterThanOrEqual(0);
+    expect(panelIndex).toBeGreaterThan(poseIndex);
+    expect(result.instructions).toContain("- pose_list_orders: List orders");
+    expect(result.instructions).toContain("- pose_delete_order: Delete an order.");
+    expect(result.tools.pose_list_orders!.deferLoading).toBe(true);
   });
 });

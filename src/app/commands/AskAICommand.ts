@@ -933,10 +933,11 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       // Reuse the same decision across tool retries and model fallback for this turn.
       let nexaBreakMinutes: number | undefined;
       let followUp: AICompletionResult["followUp"];
+      let hasPrimaryMcp = false;
       // Build toolset with toolSearch + deferLoading so casual prompts stay lightweight
       const buildTools = (activeRoute: typeof route): ToolSet => {
         const tools: ToolSet = {
-          tool_search: toolSearch({ maxResults: 5 }),
+          tool_search: toolSearch({ maxResults: hasPrimaryMcp ? 8 : 5 }),
           update_profile_trait: createTool({
             description:
               "Update a structured trait/fact in the user's profile graph memory (e.g. name, preferences, favorite things). Set value to empty/remove/delete to delete.",
@@ -1399,7 +1400,17 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       }
 
       const mcp = await mcpPromise;
-      if (mcp?.instructions) finalSystemPrompt += mcp.instructions;
+      hasPrimaryMcp = Boolean(
+        mcp?.instructions.includes("### PRIMARY WORKSPACE:"),
+      );
+      if (mcp?.instructions) {
+        if (hasPrimaryMcp) {
+          finalSystemPrompt +=
+            "\n\n### WORKSPACE ROUTING PRIORITY\n" +
+            "This chat is tied to a primary MCP workspace below. On operational or action requests, prioritize checking and acting through that primary MCP workspace before falling back to casual replies, guesses, or unrelated tools—even if the user does not name the workspace explicitly.";
+        }
+        finalSystemPrompt += mcp.instructions;
+      }
 
       const updateStatusBubble = async (text: string) => {
         if (!jid || !sock) return;
