@@ -102,12 +102,7 @@ export class CekResiCommand extends CommandInterface {
     msg: proto.IWebMessageInfo,
   ): Promise<void> {
     if (args.length === 0 || args[0]?.toLowerCase() === "form") {
-      registerPendingForm({
-        kind: "cekresi_track",
-        jid,
-        userIds: getEffectiveUserIds(user, msg),
-      });
-      await sendInteractiveForm(sock, jid, {
+      const sent = await sendInteractiveForm(sock, jid, {
         title: "📦 Lacak Paket (Cek Resi)",
         body: "Pilih kurir dan masukkan nomor resi lewat form di bawah:",
         footer: `${BotConfig.name} CekResi`,
@@ -138,6 +133,13 @@ export class CekResiCommand extends CommandInterface {
             },
           ],
         },
+      });
+      registerPendingForm({
+        kind: "cekresi_track",
+        jid,
+        userIds: getEffectiveUserIds(user, msg),
+        messageId: sent?.key?.id ?? undefined,
+        allowAnyGroupMember: jid.endsWith("@g.us"),
       });
       return;
     }

@@ -10,13 +10,20 @@ import {
 } from "../src/app/handlers/interactiveRouter.js";
 import {
   clearPendingAudioSourcesForTests,
+  getPendingAudioSource,
   rememberPendingAudioSource,
   takePendingAudioSource,
 } from "../src/app/commands/AudioFxCommand.js";
+import {
+  clearYtsChatCacheForTests,
+  getLatestChatYtsResults,
+  setLatestChatYtsResults,
+} from "../src/app/commands/YTSearchCommand.js";
 import { buildSahamRangeButtons } from "../src/app/commands/SahamCommand.js";
 import {
   CommandHandler,
   HELP_QUICK_ACTIONS,
+  isInteractiveMenuOpener,
 } from "../src/app/handlers/CommandHandler.js";
 import type { CommandRegistry } from "../src/domain/services/CommandRegistryService.js";
 import type { WebSocketInfo } from "../src/shared/types/types.js";
@@ -41,6 +48,7 @@ describe("Interactive UI batch 2 (8 commands)", () => {
   beforeEach(() => {
     clearInteractiveRouterStateForTests();
     clearPendingAudioSourcesForTests();
+    clearYtsChatCacheForTests();
   });
 
   it("sendReplyButtons supports image headers and preserves the image on fallback", async () => {
@@ -211,9 +219,81 @@ describe("Interactive UI batch 2 (8 commands)", () => {
     const sourceMsg = { key: { id: "audio-src-1" }, message: { audioMessage: {} } };
     rememberPendingAudioSource("g@g.us", ["628111@s.whatsapp.net", "9111@lid"], sourceMsg);
 
+    expect(getPendingAudioSource("g@g.us", ["stranger@s.whatsapp.net"])).toBeNull();
+    // Non-destructive read allows trying multiple effects from the same list menu
+    expect(getPendingAudioSource("g@g.us", ["9111:4@lid"])?.key?.id).toBe("audio-src-1");
+    expect(getPendingAudioSource("g@g.us", ["628111@s.whatsapp.net"])?.key?.id).toBe("audio-src-1");
+
     expect(takePendingAudioSource("g@g.us", ["stranger@s.whatsapp.net"])).toBeNull();
     expect(takePendingAudioSource("g@g.us", ["9111:4@lid"])?.key?.id).toBe("audio-src-1");
     expect(takePendingAudioSource("g@g.us", ["628111@s.whatsapp.net"])).toBeNull();
+  });
+
+  it("caches YTSearch results at chat level for group members", () => {
+    const videos = [{ title: "Song A", url: "https://youtu.be/aaa" }];
+    setLatestChatYtsResults("g@g.us", videos);
+    expect(getLatestChatYtsResults("g@g.us")).toEqual(videos);
+    expect(getLatestChatYtsResults("other@g.us")).toBeUndefined();
+  });
+
+  it("bypasses cooldown for interactive menu openers and explicit bypassCooldown continuations", async () => {
+    expect(isInteractiveMenuOpener("downloader", [])).toBe(true);
+    expect(isInteractiveMenuOpener("downloader", ["form"])).toBe(true);
+    expect(isInteractiveMenuOpener("downloader", ["https://example.com"])).toBe(false);
+    expect(isInteractiveMenuOpener("audiofx", [])).toBe(true);
+    expect(isInteractiveMenuOpener("audiofx", ["nightcore"])).toBe(false);
+    expect(isInteractiveMenuOpener("tix", ["form"])).toBe(true);
+    expect(isInteractiveMenuOpener("tix", ["film", "@jakarta"])).toBe(false);
+
+    let runs = 0;
+    const dlInfo = {
+      name: "downloader",
+      aliases: ["dl"],
+      description: "DL",
+      helpText: "Help",
+      category: "utility" as const,
+      source: "builtin" as const,
+      enabled: true,
+      disabled: false,
+      cooldown: 60_000,
+      commandClass: class {
+        async handleCommand() {
+          runs++;
+        }
+      },
+    };
+    const registry: CommandRegistry = {
+      initialize: async () => {},
+      listSync: () => [dlInfo],
+      getSync: (name: string) => (name === "downloader" || name === "dl" ? dlInfo : undefined),
+      create: async () => { throw new Error("unused"); },
+      updateCustom: async () => { throw new Error("unused"); },
+      updateBuiltin: async () => { throw new Error("unused"); },
+      removeCustom: async () => {},
+      resetBuiltin: async () => { throw new Error("unused"); },
+    };
+    const handler = new CommandHandler(
+      { getSession: async () => null } as never,
+      undefined,
+      { registry, sessionCleanupIntervalMs: 0 },
+    );
+    await handler.waitForInitialization();
+    const { sock } = createFakeSock(false);
+
+    // Opening form twice doesn't trigger cooldown
+    await handler.handleCommand("!dl form", "g@g.us", "u@s.whatsapp.net", sock, { key: {} });
+    await handler.handleCommand("!dl form", "g@g.us", "u@s.whatsapp.net", sock, { key: {} });
+    // Real execution runs, then interactive continuation with bypassCooldown still runs
+    await handler.handleCommand("!dl https://vt.tiktok.com/1/", "g@g.us", "u@s.whatsapp.net", sock, { key: {} });
+    await handler.handleCommand(
+      "!dl https://vt.tiktok.com/2/",
+      "g@g.us",
+      "u@s.whatsapp.net",
+      sock,
+      { key: {} },
+      { bypassCooldown: true },
+    );
+    expect(runs).toBe(4);
   });
 
   it("builds 3 Saham quick-range buttons excluding active range and preserving market hint", () => {

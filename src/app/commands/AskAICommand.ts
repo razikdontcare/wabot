@@ -120,9 +120,125 @@ interface ActiveAIRun {
   cancelled: boolean;
 }
 
+function parsePositiveMsEnv(
+  envName: string,
+  fallbackMs: number,
+  minMs = 10_000,
+): number {
+  const raw = process.env[envName];
+  if (!raw) return fallbackMs;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= minMs ? parsed : fallbackMs;
+}
+
+export interface ActivityTimeout {
+  signal: AbortSignal;
+  touch: () => void;
+  dispose: () => void;
+}
+
+export function createActivityTimeout(options: {
+  idleTimeoutMs: number;
+  maxTotalTimeoutMs: number;
+  parentSignal?: AbortSignal;
+}): ActivityTimeout {
+  const controller = new AbortController();
+  const maxTotalTimeoutMs = Math.max(1, options.maxTotalTimeoutMs);
+  const idleTimeoutMs = Math.min(Math.max(1, options.idleTimeoutMs), maxTotalTimeoutMs);
+
+  let disposed = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const makeTimeoutError = (message: string): Error => {
+    const err = new Error(message);
+    err.name = "TimeoutError";
+    return err;
+  };
+
+  const cleanup = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (totalTimer) {
+      clearTimeout(totalTimer);
+      totalTimer = undefined;
+    }
+    if (options.parentSignal) {
+      options.parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  };
+
+  const abortWith = (reason: unknown) => {
+    if (disposed || controller.signal.aborted) return;
+    cleanup();
+    controller.abort(reason);
+  };
+
+  const onParentAbort = () => {
+    abortWith(options.parentSignal?.reason ?? new Error("Aborted"));
+  };
+
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (disposed || controller.signal.aborted) return;
+    idleTimer = setTimeout(() => {
+      abortWith(
+        makeTimeoutError(`AI idle timeout after ${idleTimeoutMs}ms`),
+      );
+    }, idleTimeoutMs);
+    idleTimer.unref?.();
+  };
+
+  if (options.parentSignal?.aborted) {
+    abortWith(options.parentSignal.reason ?? new Error("Aborted"));
+  } else {
+    if (options.parentSignal) {
+      options.parentSignal.addEventListener("abort", onParentAbort, {
+        once: true,
+      });
+    }
+    totalTimer = setTimeout(() => {
+      abortWith(
+        makeTimeoutError(`AI total timeout after ${maxTotalTimeoutMs}ms`),
+      );
+    }, maxTotalTimeoutMs);
+    totalTimer.unref?.();
+    armIdleTimer();
+  }
+
+  return {
+    signal: controller.signal,
+    touch: () => {
+      if (disposed || controller.signal.aborted) return;
+      armIdleTimer();
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      cleanup();
+    },
+  };
+}
+
 const AI_MODEL_USAGE_OPTIONS = `${AI_MODEL_KEYS.join("|")}|default`;
-const NORMAL_TIMEOUT_MS = 90_000;
-const DEEP_RESEARCH_TIMEOUT_MS = 180_000;
+export const NORMAL_TIMEOUT_MS = parsePositiveMsEnv(
+  "AI_NORMAL_TIMEOUT_MS",
+  420_000,
+);
+export const DEEP_RESEARCH_TIMEOUT_MS = parsePositiveMsEnv(
+  "AI_DEEP_RESEARCH_TIMEOUT_MS",
+  600_000,
+);
+export const AI_IDLE_TIMEOUT_MS = parsePositiveMsEnv(
+  "AI_IDLE_TIMEOUT_MS",
+  180_000,
+);
+export const DOCUMENT_READ_TIMEOUT_MS = parsePositiveMsEnv(
+  "AI_DOCUMENT_READ_TIMEOUT_MS",
+  300_000,
+);
 const STREAM_EDIT_INTERVAL_MS = 2_000;
 const MAX_WHATSAPP_CHUNK_CHARS = 3_500;
 const SILENT_STATUS_TOOLS = new Set([
@@ -849,9 +965,9 @@ Nilai makna, bukan kata kunci. Riwayat, ringkasan dan kutipan hanya konteks. Nia
         runtimeOptions?.explicitDeepResearch === true ||
         this.detectResearchIntent(lastUserMessage);
 
-      let stopWhenSteps = 30;
+      let stopWhenSteps = 40;
       if (isResearchIntent) {
-        stopWhenSteps = 60;
+        stopWhenSteps = 75;
         finalSystemPrompt += `\n\n### DEEP RESEARCH PROTOCOL ACTIVATED
 You have identified a research-heavy request. Follow these steps for maximum accuracy:
 1. **Multi-Source Verification**: Compare information from at least 3 different sources.
@@ -859,9 +975,9 @@ You have identified a research-heavy request. Follow these steps for maximum acc
 3. **Fact Checking**: Check for contradictory information and note both sides if found.
 4. **Structured Report**: Synthesize findings clearly with bold headers and bullet lists for WhatsApp readability.
 5. **Citations**: Include the source URLs used at the end of your report.
-6. **Efficiency**: You have an increased step limit (60 steps) to complete this investigation.`;
+6. **Efficiency**: You have an increased step limit (75 steps) to complete this investigation.`;
 
-        log.info("Deep Research Mode activated for this request (60 steps)");
+        log.info("Deep Research Mode activated for this request (75 steps)");
       }
 
       const messages: ModelMessage[] = [];
@@ -881,7 +997,10 @@ You have identified a research-heavy request. Follow these steps for maximum acc
           ? await prepareSource(
               runtimeOptions.reading,
               route.model,
-              AbortSignal.any([runController.signal, AbortSignal.timeout(180_000)]),
+              AbortSignal.any([
+                runController.signal,
+                AbortSignal.timeout(DOCUMENT_READ_TIMEOUT_MS),
+              ]),
             )
           : JSON.stringify({
               sumberTerbaruDulu: availableSources.map((source) => source.name),
@@ -935,7 +1054,10 @@ You have identified a research-heavy request. Follow these steps for maximum acc
       let followUp: AICompletionResult["followUp"];
       let hasPrimaryMcp = false;
       // Build toolset with toolSearch + deferLoading so casual prompts stay lightweight
-      const buildTools = (activeRoute: typeof route): ToolSet => {
+      const buildTools = (
+        activeRoute: typeof route,
+        watchdog: ActivityTimeout,
+      ): ToolSet => {
         const tools: ToolSet = {
           tool_search: toolSearch({ maxResults: hasPrimaryMcp ? 8 : 5 }),
           update_profile_trait: createTool({
@@ -1107,13 +1229,23 @@ You have identified a research-heavy request. Follow these steps for maximum acc
             }),
             execute: async ({ url, options, query, wholeArticle }) => {
               const summarize = wholeArticle ?? (lastUserMessage.includes(url) && wantsOverview(lastUserMessage));
-              if (!query && !summarize) return web_fetch(url, options);
+              if (!query && !summarize) {
+                watchdog.touch();
+                const res = await web_fetch(url, options);
+                watchdog.touch();
+                return res;
+              }
+              watchdog.touch();
               const article = await extractWebArticle(url, options);
               if (lastUserMessage.includes(url)) rememberSource(sessionKey, article);
+              watchdog.touch();
               return prepareSource(
                 { source: article, question: summarize ? "" : query || "" },
                 activeRoute.model,
-                AbortSignal.any([runController.signal, AbortSignal.timeout(180_000)]),
+                AbortSignal.any([
+                  watchdog.signal,
+                  AbortSignal.timeout(DOCUMENT_READ_TIMEOUT_MS),
+                ]),
               );
             },
           }),
@@ -1150,7 +1282,16 @@ You have identified a research-heavy request. Follow these steps for maximum acc
                 log.info(
                   `Executing delegated task to subagent '${agentType}': ${task}`,
                 );
-                return await runSubagentTask(activeRoute, agentType, task, tools);
+                watchdog.touch();
+                const output = await runSubagentTask(
+                  activeRoute,
+                  agentType,
+                  task,
+                  tools,
+                  watchdog.signal,
+                );
+                watchdog.touch();
+                return output;
               } catch (err) {
                 log.error(`Error in subagent delegation:`, err);
                 return `Error executing delegated task: ${err instanceof Error ? err.message : String(err)}`;
@@ -1438,122 +1579,130 @@ You have identified a research-heavy request. Follow these steps for maximum acc
         activeRoute: typeof route,
         attemptSteering: Steering,
       ): Promise<{ finalText: string; hadVisibleOutput: boolean }> => {
-        const aiTools = buildTools(activeRoute);
-        const agent = createAskAgent(
-          activeRoute,
-          finalSystemPrompt,
-          aiTools,
-          stopWhenSteps,
-        );
-
-        const timeoutMs = isResearchIntent
+        const maxTotalTimeoutMs = isResearchIntent
           ? DEEP_RESEARCH_TIMEOUT_MS
           : NORMAL_TIMEOUT_MS;
-        const attemptSignal = AbortSignal.any([
-          runController.signal,
-          AbortSignal.timeout(timeoutMs),
-        ]);
+        const idleTimeoutMs = Math.min(AI_IDLE_TIMEOUT_MS, maxTotalTimeoutMs);
+        const watchdog = createActivityTimeout({
+          idleTimeoutMs,
+          maxTotalTimeoutMs,
+          parentSignal: runController.signal,
+        });
 
-        let streamedText = "";
-        let lastStreamEditAt = 0;
-        let lastStreamEditValue = "";
-        let hadVisibleOutput = false;
-
-        const onStepFinish = async ({
-          toolCalls,
-        }: {
-          toolCalls?: Array<{ toolName?: string } | undefined>;
-        }) => {
-          log.debug(
-            `AI step finished using provider=${activeRoute.provider}, model=${activeRoute.modelId}`,
+        try {
+          const aiTools = buildTools(activeRoute, watchdog);
+          const agent = createAskAgent(
+            activeRoute,
+            finalSystemPrompt,
+            aiTools,
+            stopWhenSteps,
           );
 
-          const visibleTools = (toolCalls || [])
-            .map((call) => call?.toolName)
-            .filter(
-              (name): name is string =>
-                Boolean(name) && !SILENT_STATUS_TOOLS.has(name!),
+          let streamedText = "";
+          let lastStreamEditAt = 0;
+          let lastStreamEditValue = "";
+          let hadVisibleOutput = false;
+
+          const onStepFinish = async ({
+            toolCalls,
+          }: {
+            toolCalls?: Array<{ toolName?: string } | undefined>;
+          }) => {
+            watchdog.touch();
+            log.debug(
+              `AI step finished using provider=${activeRoute.provider}, model=${activeRoute.modelId}`,
             );
 
-          if (visibleTools.length > 0) {
-            log.info(`Tool calls detected: ${visibleTools.join(", ")}`);
-            const toolDescriptions = visibleTools.map((name) => {
-              const emoji = TOOL_EMOJIS[name] || "🛠️";
-              const readableName = name
-                .replace(/_/g, " ")
-                .replace(/\b\w/g, (l: string) => l.toUpperCase());
-              return `${emoji} *${readableName}*`;
-            });
-            statusState = "working";
-            hadVisibleOutput = true;
-            await updateStatusBubble(
-              `🛠️ *AI sedang bekerja:*\n\n${toolDescriptions.join("\n")}`,
-            );
-          }
-        };
+            const visibleTools = (toolCalls || [])
+              .map((call) => call?.toolName)
+              .filter(
+                (name): name is string =>
+                  Boolean(name) && !SILENT_STATUS_TOOLS.has(name!),
+              );
 
-        // Prefer streaming when available (production ToolLoopAgent); fall back to generate for legacy mocks
-        if (typeof agent.stream === "function") {
-          const streamResult = await agent.stream({
-            messages,
-            abortSignal: attemptSignal,
-            experimental_steering: attemptSteering,
-            onStepFinish,
-          });
-
-          for await (const part of streamResult.fullStream) {
-            if (part.type === "tool-call") {
-              if (!SILENT_STATUS_TOOLS.has(part.toolName)) {
-                streamedText = "";
-                const emoji = TOOL_EMOJIS[part.toolName] || "🛠️";
-                const readableName = part.toolName
+            if (visibleTools.length > 0) {
+              log.info(`Tool calls detected: ${visibleTools.join(", ")}`);
+              const toolDescriptions = visibleTools.map((name) => {
+                const emoji = TOOL_EMOJIS[name] || "🛠️";
+                const readableName = name
                   .replace(/_/g, " ")
                   .replace(/\b\w/g, (l: string) => l.toUpperCase());
-                statusState = "working";
-                hadVisibleOutput = true;
-                await updateStatusBubble(
-                  `🛠️ *AI sedang bekerja:*\n\n${emoji} *${readableName}*`,
-                );
-              }
-            } else if (part.type === "text-delta") {
-              streamedText += part.text;
-              const now = Date.now();
-              if (
-                streamedText.trim().length > 0 &&
-                now - lastStreamEditAt >= STREAM_EDIT_INTERVAL_MS
-              ) {
-                const preview = formatResponseForWhatsApp(streamedText);
-                const clipped =
-                  preview.length > MAX_WHATSAPP_CHUNK_CHARS - 10
-                    ? preview.slice(0, MAX_WHATSAPP_CHUNK_CHARS - 10)
-                    : preview;
-                const display = `${clipped} ▍`;
-                if (display !== lastStreamEditValue) {
-                  lastStreamEditAt = now;
-                  lastStreamEditValue = display;
-                  statusState = "streaming";
+                return `${emoji} *${readableName}*`;
+              });
+              statusState = "working";
+              hadVisibleOutput = true;
+              await updateStatusBubble(
+                `🛠️ *AI sedang bekerja:*\n\n${toolDescriptions.join("\n")}`,
+              );
+            }
+          };
+
+          // Prefer streaming when available (production ToolLoopAgent); fall back to generate for legacy mocks
+          if (typeof agent.stream === "function") {
+            const streamResult = await agent.stream({
+              messages,
+              abortSignal: watchdog.signal,
+              experimental_steering: attemptSteering,
+              onStepFinish,
+            });
+
+            for await (const part of streamResult.fullStream) {
+              watchdog.touch();
+              if (part.type === "tool-call") {
+                if (!SILENT_STATUS_TOOLS.has(part.toolName)) {
+                  streamedText = "";
+                  const emoji = TOOL_EMOJIS[part.toolName] || "🛠️";
+                  const readableName = part.toolName
+                    .replace(/_/g, " ")
+                    .replace(/\b\w/g, (l: string) => l.toUpperCase());
+                  statusState = "working";
                   hadVisibleOutput = true;
-                  await updateStatusBubble(display);
+                  await updateStatusBubble(
+                    `🛠️ *AI sedang bekerja:*\n\n${emoji} *${readableName}*`,
+                  );
+                }
+              } else if (part.type === "text-delta") {
+                streamedText += part.text;
+                const now = Date.now();
+                if (
+                  streamedText.trim().length > 0 &&
+                  now - lastStreamEditAt >= STREAM_EDIT_INTERVAL_MS
+                ) {
+                  const preview = formatResponseForWhatsApp(streamedText);
+                  const clipped =
+                    preview.length > MAX_WHATSAPP_CHUNK_CHARS - 10
+                      ? preview.slice(0, MAX_WHATSAPP_CHUNK_CHARS - 10)
+                      : preview;
+                  const display = `${clipped} ▍`;
+                  if (display !== lastStreamEditValue) {
+                    lastStreamEditAt = now;
+                    lastStreamEditValue = display;
+                    statusState = "streaming";
+                    hadVisibleOutput = true;
+                    await updateStatusBubble(display);
+                  }
                 }
               }
             }
+
+            const finalText =
+              (await streamResult.text)?.trim() || streamedText.trim();
+            return { finalText, hadVisibleOutput };
           }
 
-          const finalText =
-            (await streamResult.text)?.trim() || streamedText.trim();
-          return { finalText, hadVisibleOutput };
+          const result = await agent.generate({
+            messages,
+            abortSignal: watchdog.signal,
+            experimental_steering: attemptSteering,
+            onStepFinish,
+          });
+          return {
+            finalText: result.text?.trim() ?? "",
+            hadVisibleOutput,
+          };
+        } finally {
+          watchdog.dispose();
         }
-
-        const result = await agent.generate({
-          messages,
-          abortSignal: attemptSignal,
-          experimental_steering: attemptSteering,
-          onStepFinish,
-        });
-        return {
-          finalText: result.text?.trim() ?? "",
-          hadVisibleOutput,
-        };
       };
 
       let finalText = "";

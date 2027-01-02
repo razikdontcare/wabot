@@ -36,9 +36,13 @@ interface PendingDownloadChoice {
 
 interface PendingFormContext {
   kind: InteractiveFormKind;
-  jid: string;
+  originJid: string;
   userIds: string[];
+  messageId?: string;
+  allowAnyGroupMember: boolean;
 }
+
+const DUPLICATE_CMD_TAP_MS = 1200;
 
 const mcpApprovals = new NodeCache({
   stdTTL: MCP_TOKEN_TTL_SECONDS,
@@ -55,6 +59,12 @@ const pendingDownloadUrls = new NodeCache({
 const pendingForms = new NodeCache({
   stdTTL: FORM_CONTEXT_TTL_SECONDS,
   checkperiod: 60,
+  useClones: false,
+});
+
+const recentCmdTaps = new NodeCache({
+  stdTTL: 5,
+  checkperiod: 30,
   useClones: false,
 });
 
@@ -90,27 +100,46 @@ export function registerMcpConfirmation(input: {
   return token;
 }
 
+function formUserKey(userId: string): string {
+  return `user:${normalizeId(userId)}`;
+}
+
+function formMessageKey(messageId: string): string {
+  return `msg:${messageId}`;
+}
+
 export function registerPendingForm(input: {
   kind: InteractiveFormKind;
   jid: string;
   userIds: string[];
+  messageId?: string;
+  allowAnyGroupMember?: boolean;
 }): void {
   const normalizedIds = Array.from(
     new Set(input.userIds.map(normalizeId).filter(Boolean)),
   );
+  const allowAnyGroupMember =
+    input.allowAnyGroupMember ?? input.jid.endsWith("@g.us");
   const entry: PendingFormContext = {
     kind: input.kind,
-    jid: input.jid,
+    originJid: input.jid,
     userIds: normalizedIds,
+    messageId: input.messageId,
+    allowAnyGroupMember,
   };
+  if (input.messageId) {
+    pendingForms.set(formMessageKey(input.messageId), entry);
+  }
   for (const id of normalizedIds) {
     pendingForms.set(formCacheKey(input.jid, id), entry);
+    pendingForms.set(formUserKey(id), entry);
   }
 }
 
 export function clearPendingFormsForUser(jid: string, userIds: string[]): void {
   for (const id of userIds) {
     pendingForms.del(formCacheKey(jid, id));
+    pendingForms.del(formUserKey(id));
   }
 }
 
@@ -135,6 +164,43 @@ export function clearInteractiveRouterStateForTests(): void {
   mcpApprovals.flushAll();
   pendingDownloadUrls.flushAll();
   pendingForms.flushAll();
+  recentCmdTaps.flushAll();
+}
+
+export function inferFormKindFromAnswers(
+  answers: FormAnswers,
+): InteractiveFormKind | null {
+  if (firstString(answers.url)) return "dl_request";
+  if (firstString(answers.resi)) return "cekresi_track";
+  if (firstString(answers.from) && firstString(answers.to)) return "kurs_convert";
+  if (firstString(answers.archetype)) return "rpg_setup";
+  if (
+    firstString(answers.message) &&
+    (firstString(answers.time_preset) ||
+      firstString(answers.custom_time) ||
+      firstString(answers.delivery))
+  ) {
+    return "remind_create";
+  }
+  if (
+    firstString(answers.city) &&
+    (firstString(answers.view) || firstString(answers.date))
+  ) {
+    return "tix_search";
+  }
+  return null;
+}
+
+function shouldBypassCooldownForInteractiveCmd(commandBody: string): boolean {
+  return (
+    /^(yts|ytsearch)\s+\d+/i.test(commandBody) ||
+    /^(audiofx|afx)\s+\S+/i.test(commandBody) ||
+    /^(rps)\s+(batu|kertas|gunting|join|stop)/i.test(commandBody) ||
+    /^(rpg)\s+/i.test(commandBody) ||
+    /^(hangman|hm)\s+(join|status|leave|stop)/i.test(commandBody) ||
+    /^(pdf)\s+(done|status|cancel)/i.test(commandBody) ||
+    /^(stickerpack|spack)\s+(done|status|cancel)/i.test(commandBody)
+  );
 }
 
 function isAuthorizedUser(
@@ -151,9 +217,17 @@ export function buildCommandFromFormAnswers(
 ): string | null {
   switch (kind) {
     case "rpg_setup": {
-      const mode = firstString(answers.mode).toLowerCase();
-      const archetype = firstString(answers.archetype).toLowerCase() || "pendekar";
-      const heroName = firstString(answers.hero_name).replace(/\s+/g, " ").slice(0, 24);
+      const rawMode = firstString(answers.mode).toLowerCase();
+      const mode = rawMode.includes("party") ? "party" : "solo";
+      const rawArchetype = firstString(answers.archetype).toLowerCase();
+      const archetype = rawArchetype.includes("dukun")
+        ? "dukun"
+        : rawArchetype.includes("penjelajah")
+          ? "penjelajah"
+          : "pendekar";
+      const heroName = firstString(answers.hero_name)
+        .replace(/\s+/g, " ")
+        .slice(0, 24);
       if (mode === "party") {
         return `rpg mulai party ${archetype}`.trim();
       }
@@ -162,20 +236,41 @@ export function buildCommandFromFormAnswers(
       return parts.join(" ");
     }
     case "remind_create": {
-      const preset = firstString(answers.time_preset);
+      const rawPreset = firstString(answers.time_preset);
+      const lowerPreset = rawPreset.toLowerCase();
+      const preset =
+        lowerPreset.includes("custom") || lowerPreset.includes("tulis waktu")
+          ? "custom"
+          : lowerPreset.includes("besok pagi")
+            ? "besok pagi"
+            : rawPreset;
       const customTime = firstString(answers.custom_time);
-      const delivery = firstString(answers.delivery).toLowerCase();
+      const rawDelivery = firstString(answers.delivery).toLowerCase();
+      const delivery = rawDelivery.includes("native") ? "native" : "cron";
       const message = firstString(answers.message).replace(/\s+/g, " ");
-      const timePhrase =
-        preset && preset !== "custom" ? preset : customTime;
+      const timePhrase = preset && preset !== "custom" ? preset : customTime;
       if (!timePhrase || !message) return null;
       const flag = delivery === "native" ? "--native " : "";
       return `remind ${flag}${timePhrase} | ${message}`;
     }
     case "tix_search": {
       const city = firstString(answers.city) || "JAKARTA";
-      const view = firstString(answers.view).toLowerCase() || "film";
-      const date = firstString(answers.date).toLowerCase() || "today";
+      const rawView = firstString(answers.view).toLowerCase();
+      const view = rawView.includes("katalog")
+        ? "katalog"
+        : rawView.includes("upcoming") || rawView.includes("segera")
+          ? "upcoming"
+          : rawView.includes("bioskop")
+            ? "bioskop"
+            : "film";
+      const rawDate = firstString(answers.date).toLowerCase();
+      const date = rawDate.includes("besok")
+        ? "besok"
+        : rawDate.includes("lusa")
+          ? "lusa"
+          : !rawDate || rawDate.includes("today") || rawDate.includes("hari ini")
+            ? "today"
+            : rawDate;
       const dateArg = date === "today" ? "" : ` ${date}`;
       const citySlug = city.toLowerCase().replace(/\s+/g, " ").trim();
       if (view === "katalog") {
@@ -190,28 +285,48 @@ export function buildCommandFromFormAnswers(
       return `tix film @${citySlug}${dateArg} --now`;
     }
     case "dl_request": {
-      const url = firstString(answers.url);
-      if (!/^https?:\/\/\S+$/i.test(url)) return null;
+      const rawUrl = firstString(answers.url);
+      const urlMatch = rawUrl.match(/https?:\/\/\S+/i);
+      if (!urlMatch) return null;
+      const url = urlMatch[0];
       const mode = firstString(answers.mode).toLowerCase() || "video";
       const extra = firstString(answers.extra).toLowerCase();
       const flags: string[] = [];
-      if (mode === "audio") flags.push("audio");
-      else if (mode === "doc_video") flags.push("--doc");
-      else if (mode === "doc_audio") flags.push("audio", "--doc");
-      if (extra === "curl_ua") flags.push("--curl-ua");
+      if (
+        mode.includes("doc_audio") ||
+        (mode.includes("dokumen") &&
+          (mode.includes("audio") || mode.includes("mp3")))
+      ) {
+        flags.push("audio", "--doc");
+      } else if (mode.includes("doc_video") || mode.includes("dokumen")) {
+        flags.push("--doc");
+      } else if (
+        mode.includes("audio") ||
+        mode.includes("ogg") ||
+        mode.includes("opus")
+      ) {
+        flags.push("audio");
+      }
+      if (extra === "curl_ua" || extra.includes("curl")) {
+        flags.push("--curl-ua");
+      }
       return ["dl", ...flags, url].join(" ");
     }
     case "cekresi_track": {
-      const courier = (firstString(answers.courier) || "spx")
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "");
+      const rawCourier = (firstString(answers.courier) || "spx").toLowerCase();
+      const courier =
+        rawCourier.includes("shopee") || rawCourier.includes("spx")
+          ? "spx"
+          : rawCourier.replace(/[^a-z0-9_-]/g, "");
       const resi = firstString(answers.resi).replace(/\s+/g, "");
       if (!courier || !resi) return null;
       return `cekresi ${courier} ${resi}`;
     }
     case "kurs_convert": {
-      const from = firstString(answers.from).replace(/\s+/g, "").toUpperCase();
-      const to = firstString(answers.to).replace(/\s+/g, "").toUpperCase();
+      const fromRaw = firstString(answers.from);
+      const toRaw = firstString(answers.to);
+      const from = fromRaw.match(/^([A-Za-z]{2,6})\b/)?.[1]?.toUpperCase() ?? "";
+      const to = toRaw.match(/^([A-Za-z]{2,6})\b/)?.[1]?.toUpperCase() ?? "";
       const amount = (firstString(answers.amount) || "1").replace(/\s+/g, "");
       if (!from || !to) return null;
       return `kurs ${amount} ${from} ${to}`;
@@ -246,12 +361,24 @@ export async function handleInteractiveResponse(
         log.warn(`Rejected unsafe interactive cmd payload from ${user} in ${jid}`);
         return true;
       }
+      const dedupKey = `${normalizeId(user)}:${jid}:${rawId}:${tap.quotedId ?? ""}`;
+      const lastTapAt = recentCmdTaps.get<number>(dedupKey);
+      const now = Date.now();
+      if (typeof lastTapAt === "number" && now - lastTapAt < DUPLICATE_CMD_TAP_MS) {
+        log.debug(`Suppressed duplicate interactive tap '${rawId}' from ${user} in ${jid}`);
+        return true;
+      }
+      recentCmdTaps.set(dedupKey, now);
+
       await commandHandler.handleCommand(
         `${config.prefix}${commandBody}`,
         jid,
         user,
         sock,
         msg,
+        shouldBypassCooldownForInteractiveCmd(commandBody)
+          ? { bypassCooldown: true }
+          : undefined,
       );
       return true;
     }
@@ -293,6 +420,7 @@ export async function handleInteractiveResponse(
         user,
         sock,
         msg,
+        { bypassCooldown: true },
       );
       return true;
     }
@@ -326,6 +454,7 @@ export async function handleInteractiveResponse(
         user,
         sock,
         msg,
+        { bypassCooldown: true },
       );
       return true;
     }
@@ -336,26 +465,65 @@ export async function handleInteractiveResponse(
   // 3. Interactive form submission
   if (tap.kind === "form") {
     let context: PendingFormContext | undefined;
-    for (const id of senderIds) {
-      const hit = pendingForms.get<PendingFormContext>(formCacheKey(jid, id));
-      if (hit) {
-        context = hit;
-        break;
+    let matchedByUserFallback = false;
+
+    // Primary: match by quoted form message ID (supports Group -> DM & multi-member group forms)
+    if (tap.quotedId) {
+      context = pendingForms.get<PendingFormContext>(formMessageKey(tap.quotedId));
+    }
+
+    // Secondary: same-chat user key
+    if (!context) {
+      for (const id of senderIds) {
+        const hit = pendingForms.get<PendingFormContext>(formCacheKey(jid, id));
+        if (hit) {
+          context = hit;
+          matchedByUserFallback = true;
+          break;
+        }
       }
     }
 
+    // Tertiary: cross-chat user fallback (e.g. Android Group -> DM without stanzaId)
     if (!context) {
+      for (const id of senderIds) {
+        const hit = pendingForms.get<PendingFormContext>(formUserKey(id));
+        if (hit) {
+          context = hit;
+          matchedByUserFallback = true;
+          break;
+        }
+      }
+    }
+
+    if (context) {
+      const isAuthorized =
+        matchedByUserFallback ||
+        isAuthorizedUser(context.userIds, senderIds) ||
+        (context.allowAnyGroupMember && context.originJid.endsWith("@g.us"));
+      if (!isAuthorized) {
+        return false;
+      }
+    }
+
+    const formKind = context?.kind ?? inferFormKindFromAnswers(tap.answers);
+    if (!formKind) {
       log.debug(`Received form response with no pending form for ${user} in ${jid}`);
       return false;
     }
 
-    if (context.jid !== jid || !isAuthorizedUser(context.userIds, senderIds)) {
-      return false;
+    const effectiveOriginJid =
+      context?.originJid ??
+      (tap.quotedRemoteJid?.endsWith("@g.us") ? tap.quotedRemoteJid : jid);
+
+    // Clear per-user keys for the submitter (keep msg:<id> active for group forms until TTL)
+    clearPendingFormsForUser(effectiveOriginJid, senderIds);
+    clearPendingFormsForUser(jid, senderIds);
+    if (context?.messageId && !context.allowAnyGroupMember) {
+      pendingForms.del(formMessageKey(context.messageId));
     }
 
-    clearPendingFormsForUser(jid, context.userIds);
-
-    const commandBody = buildCommandFromFormAnswers(context.kind, tap.answers);
+    const commandBody = buildCommandFromFormAnswers(formKind, tap.answers);
     if (!commandBody) {
       await sock.sendMessage(jid, {
         text: `${config.emoji.error} Data form belum lengkap. Silakan coba kirim ulang form-nya.`,
@@ -363,12 +531,26 @@ export async function handleInteractiveResponse(
       return true;
     }
 
+    let targetJid = jid;
+    if (
+      formKind === "rpg_setup" &&
+      commandBody.startsWith("rpg mulai party") &&
+      !jid.endsWith("@g.us") &&
+      effectiveOriginJid.endsWith("@g.us")
+    ) {
+      targetJid = effectiveOriginJid;
+      await sock.sendMessage(jid, {
+        text: "✅ Setup Party RPG diterima, memproses di grup...",
+      });
+    }
+
     await commandHandler.handleCommand(
       `${config.prefix}${commandBody}`,
-      jid,
+      targetJid,
       user,
       sock,
       msg,
+      { bypassCooldown: true },
     );
     return true;
   }

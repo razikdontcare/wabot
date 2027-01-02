@@ -21,6 +21,7 @@ export async function runSubagentTask(
   agentType: "researcher" | "coder" | "writer",
   task: string,
   parentTools?: ToolSet,
+  abortSignal?: AbortSignal,
 ): Promise<string> {
   // 1. Select specific toolset for the agentType to prevent tool pollution
   const subagentTools: ToolSet = {};
@@ -58,7 +59,7 @@ export async function runSubagentTask(
     model: route.model,
     instructions,
     tools: subagentTools,
-    stopWhen: isStepCount(20),
+    stopWhen: isStepCount(30),
   });
 
   const result = await subagent.generate({
@@ -68,6 +69,7 @@ export async function runSubagentTask(
         content: `Execute the following task and return a complete report: "${task}"`,
       },
     ],
+    ...(abortSignal ? { abortSignal } : {}),
   });
 
   return result.text || "Subagent failed to produce a response.";

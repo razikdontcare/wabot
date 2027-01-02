@@ -310,13 +310,7 @@ export class RemindCommand extends CommandInterface {
     msg: proto.IWebMessageInfo,
     config: typeof BotConfig,
   ): Promise<void> {
-    registerPendingForm({
-      kind: "remind_create",
-      jid,
-      userIds: getEffectiveUserIds(user, msg),
-    });
-
-    await sendInteractiveForm(sock, jid, {
+    const sent = await sendInteractiveForm(sock, jid, {
       title: "⏰ Buat Pengingat",
       body: "Atur waktu, mode pengiriman, dan pesan pengingatmu lewat form di bawah:",
       footer: `${config.name} Reminder (WIB)`,
@@ -368,6 +362,14 @@ export class RemindCommand extends CommandInterface {
           },
         ],
       },
+    });
+
+    registerPendingForm({
+      kind: "remind_create",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+      messageId: sent?.key?.id ?? undefined,
+      allowAnyGroupMember: jid.endsWith("@g.us"),
     });
   }
 
