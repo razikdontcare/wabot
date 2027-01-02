@@ -6,10 +6,15 @@ import { WebSocketInfo } from "../../shared/types/types.js";
 import { getAllRegisteredGroupJids } from "../../app/commands/RegisterGroupCommand.js";
 import { VIPService } from "../../domain/services/VIPService.js";
 import { ReminderService } from "../../domain/services/ReminderService.js";
+import { UserPreferenceService } from "../../domain/services/UserPreferenceService.js";
+import { generateNexaReunion } from "../../domain/services/NexaReunion.js";
 import {
-  FreeGamesService,
-  GamerPowerGiveaway,
-} from "../../domain/services/FreeGamesService.js";
+  AIConversationService,
+  buildConversationSessionKey,
+} from "../../domain/services/AIConversationService.js";
+import { trackAIMessageId } from "../../shared/utils/aiReplyTracker.js";
+import { FreeGamesService } from "../../domain/services/FreeGamesService.js";
+import { sendFreeGameOffer } from "../../domain/services/FreeGamesFormatter.js";
 import {
   downloadShakemapBuffer,
   fetchLatestGempa,
@@ -24,6 +29,7 @@ let isFreeGamesSchedulerInitialized = false;
 let isGempaSchedulerInitialized = false;
 let isVIPCleanupSchedulerInitialized = false;
 let isReminderSchedulerInitialized = false;
+let isNexaSchedulerInitialized = false;
 let isDailyMorningSchedulerInitialized = false;
 
 // Helper to get the current active socket from the global BotClient instance
@@ -83,6 +89,65 @@ export async function scheduleVIPCleanup() {
       log.error("Error in VIP cleanup task:", error);
     }
   });
+}
+
+export function scheduleNexaFollowUps(): void {
+  if (isNexaSchedulerInitialized) return;
+  isNexaSchedulerInitialized = true;
+  let running = false;
+  cron.schedule("*/15 9-20 * * *", async () => {
+    if (running || !getCurrentSocket()?.ws.isOpen) return;
+    running = true;
+    try {
+      const service = new UserPreferenceService(await getMongoClient());
+      await service.discardExpiredNexaFollowUps(new Date());
+      for (let i = 0; i < 25; i++) {
+        const sock = getCurrentSocket();
+        if (!sock?.ws.isOpen) break;
+        const claimedAt = new Date();
+        const next = await service.claimNexaFollowUp(claimedAt);
+        if (!next?.nexaFollowUp) break;
+        const { user, nexaFollowUp } = next;
+        const text = nexaFollowUp.reunion
+          ? await generateNexaReunion(nexaFollowUp, next.aiModelPreference)
+              .catch((error) => {
+                log.warn("Failed to generate Nexa reunion:", error);
+                return undefined;
+              })
+          : nexaFollowUp.text;
+        // A new chat may have cancelled or replaced the greeting during generation.
+        if (!(await service.consumeNexaFollowUp(user, claimedAt))) continue;
+        const liveSocket = getCurrentSocket();
+        if (!text || !liveSocket?.ws.isOpen) {
+          await service.retryNexaFollowUp(next, claimedAt);
+          continue;
+        }
+        const sent = await liveSocket.sendMessage(user, { text })
+          .catch((error) => {
+            log.error("Failed to deliver Nexa follow-up:", error);
+            return undefined;
+          });
+        if (!sent) {
+          await service.retryNexaFollowUp(next, claimedAt);
+          continue;
+        }
+        trackAIMessageId(sent.key.id);
+        try {
+          await AIConversationService.getInstance().addMessage(
+            buildConversationSessionKey(user, user),
+            "assistant",
+            text,
+          );
+        } catch (error) {
+          log.error("Failed to record Nexa follow-up:", error);
+        }
+      }
+    } catch (error) {
+      log.error("Failed to check Nexa follow-ups:", error);
+    } finally {
+      running = false;
+    }
+  }, { timezone: "Asia/Jakarta" });
 }
 
 // Reminder checker: Runs every minute to check and send due reminders
@@ -196,12 +261,13 @@ export async function scheduleFreeGamesNotification() {
         const targetUrl = await freeGamesService.resolveRedirectLocation(
           giveaway.open_giveaway_url,
         );
-        const message = formatFreeGamesMessage(giveaway, targetUrl);
         let sentToAtLeastOneGroup = false;
 
         for (const groupJid of targetGroups) {
           try {
-            await sock.sendMessage(groupJid, { text: message });
+            await sendFreeGameOffer(sock, groupJid, giveaway, targetUrl, {
+              includeOptOutHint: true,
+            });
             sentToAtLeastOneGroup = true;
           } catch (error) {
             log.error(
@@ -327,74 +393,4 @@ export async function scheduleGempaNotification() {
   });
 
   log.info("BMKG gempa notifier scheduled (runs every 5 minutes)");
-}
-
-function formatFreeGamesMessage(
-  giveaway: GamerPowerGiveaway,
-  targetUrl: string,
-): string {
-  const endDate = formatFreeGamesEndDate(giveaway.end_date);
-  const worth =
-    giveaway.worth && giveaway.worth !== "N/A" ? giveaway.worth : "Gratis";
-
-  return [
-    "🎁 *Giveaway Game Baru Terdeteksi!*",
-    "",
-    `🎮 *${giveaway.title}*`,
-    `💰 Worth: ${worth}`,
-    `🖥️ Platform: ${giveaway.platforms || "N/A"}`,
-    `🧩 Type: ${giveaway.type || "N/A"}`,
-    `⏳ Berakhir: ${endDate}`,
-    `🔗 Link: ${targetUrl}`,
-    "",
-    "Matikan notifikasi dengan */freegames off*",
-  ].join("\n");
-}
-
-function formatFreeGamesEndDate(rawEndDate?: string): string {
-  if (!rawEndDate || rawEndDate === "N/A") {
-    return "Tidak diketahui";
-  }
-
-  const normalized = rawEndDate.trim();
-
-  const match = normalized.match(
-    /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/,
-  );
-
-  let parsedDate: Date | null = null;
-
-  if (match) {
-    const [, year, month, day, hour = "00", minute = "00", second = "00"] =
-      match;
-    parsedDate = new Date(
-      Number(year),
-      Number(month) - 1,
-      Number(day),
-      Number(hour),
-      Number(minute),
-      Number(second),
-    );
-  } else {
-    const fallback = new Date(normalized);
-    if (!Number.isNaN(fallback.getTime())) {
-      parsedDate = fallback;
-    }
-  }
-
-  if (!parsedDate) {
-    return normalized;
-  }
-
-  const formatted = new Intl.DateTimeFormat("id-ID", {
-    day: "2-digit",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone: "Asia/Jakarta",
-  }).format(parsedDate);
-
-  return `${formatted} WIB`;
 }

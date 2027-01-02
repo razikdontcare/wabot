@@ -314,4 +314,15 @@ describe("Baileys v7.2.0 BotClient Adjustments (C2–C4)", () => {
     expect(DEFAULT_RECENT_MESSAGE_CACHE.maxMessages).toBe(512);
     expect(DEFAULT_RECENT_MESSAGE_CACHE.ttlMs).toBeUndefined();
   });
+
+  test("baileys@7.4.0 and ws >= 8.23.4 are installed per security requirements", async () => {
+    const baileysPkg = await Bun.file("node_modules/baileys/package.json").json();
+    const wsPkg = await Bun.file("node_modules/ws/package.json").json();
+
+    expect(baileysPkg.version).toBe("7.4.0");
+    const [maj, min, patch] = String(wsPkg.version).split(".").map(Number);
+    const meetsWsMin =
+      maj > 8 || (maj === 8 && (min > 23 || (min === 23 && patch >= 4)));
+    expect(meetsWsMin).toBe(true);
+  });
 });

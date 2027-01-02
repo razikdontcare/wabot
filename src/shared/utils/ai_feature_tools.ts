@@ -37,6 +37,7 @@ import {
   renderDiagramPng,
 } from "../../domain/services/VisualRenderService.js";
 import { addExif, createSticker } from "./stickerProcessor.js";
+import { buildMediaMessageContent } from "./mediaHelper.js";
 import { BotConfig } from "../../infrastructure/config/config.js";
 
 export interface NativeToolChatContext {
@@ -336,12 +337,14 @@ export function createNativeFeatureTools(
                 if (asDocument) {
                   const sent = await chatContext.sock.sendMessage(
                     chatContext.jid,
-                    {
-                      document: png,
+                    buildMediaMessageContent({
+                      type: "document",
+                      media: png,
                       mimetype: "image/png",
                       fileName: `diagram-${type}.png`,
                       caption: finalCaption,
-                    },
+                      previewImage: png,
+                    }),
                   );
                   trackAIMessageId(sent?.key?.id);
                   return `Diagram (${type}) berhasil dikirim sebagai dokumen PNG.`;

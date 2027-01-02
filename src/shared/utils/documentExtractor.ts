@@ -1,4 +1,7 @@
 import { extractText } from "unpdf";
+import { unzipSync, zipSync } from "fflate";
+import mammoth from "mammoth";
+import { createSource, type ReadingSource } from "./readingSources.js";
 
 export const MAX_AI_DOCUMENT_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_AI_DOCUMENT_CHARS = 15_000;
@@ -80,11 +83,19 @@ export function isTextDocument(
   return TEXT_EXTENSIONS.has(getLowerExtension(fileName));
 }
 
+function isDocxDocument(mime?: string | null, name?: string | null): boolean {
+  return getLowerExtension(name) === ".docx" ||
+    mime?.split(";")[0].trim().toLowerCase() ===
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+}
+
 export function isSupportedAIDocument(
   mimetype?: string | null,
   fileName?: string | null,
 ): boolean {
-  return isPdfDocument(mimetype, fileName) || isTextDocument(mimetype, fileName);
+  return isPdfDocument(mimetype, fileName) ||
+    isDocxDocument(mimetype, fileName) ||
+    isTextDocument(mimetype, fileName);
 }
 
 export interface ExtractedDocument {
@@ -93,32 +104,53 @@ export interface ExtractedDocument {
   pageCount?: number;
 }
 
+export async function readDocument(
+  buffer: Buffer,
+  mimetype?: string | null,
+  fileName?: string | null,
+): Promise<ReadingSource | null> {
+  if (!buffer.length || buffer.length > MAX_AI_DOCUMENT_BYTES) {
+    return null;
+  }
+
+  const name = fileName?.trim() || "Dokumen";
+  if (isPdfDocument(mimetype, fileName)) {
+    const result = await extractText(new Uint8Array(buffer), {
+      mergePages: false,
+    });
+    return createSource(name, result.text, true);
+  }
+  if (isDocxDocument(mimetype, fileName)) {
+    // Keep the Word body only. Embedded media and external relationships aren't needed.
+    const xml = unzipSync(buffer, {
+      filter(entry) {
+        if (entry.name !== "word/document.xml") return false;
+        if (entry.originalSize > 8 * 1024 * 1024) {
+          throw new Error("Isi DOCX terlalu besar. Kirim per bab.");
+        }
+        return true;
+      },
+    });
+    if (!xml["word/document.xml"]?.length) throw new Error("Berkas DOCX tidak valid.");
+    const result = await mammoth.extractRawText({
+      buffer: Buffer.from(zipSync(xml, { level: 0 })),
+    });
+    return createSource(name, [result.value]);
+  }
+  if (!isTextDocument(mimetype, fileName)) return null;
+  return createSource(name, [buffer.toString("utf-8")]);
+}
+
+// Compatibility preview for callers that need a single short string.
 export async function extractTextFromDocumentBuffer(
   buffer: Buffer,
   mimetype?: string | null,
   fileName?: string | null,
 ): Promise<ExtractedDocument | null> {
-  if (!buffer.length || buffer.length > MAX_AI_DOCUMENT_BYTES) {
-    return null;
-  }
-
-  let rawText = "";
-  let pageCount: number | undefined;
-
-  if (isPdfDocument(mimetype, fileName)) {
-    const result = await extractText(new Uint8Array(buffer), {
-      mergePages: true,
-    });
-    pageCount = result.totalPages;
-    rawText = Array.isArray(result.text) ? result.text.join("\n\n") : result.text;
-  } else if (isTextDocument(mimetype, fileName)) {
-    rawText = buffer.toString("utf-8");
-  } else {
-    return null;
-  }
-
-  const cleaned = rawText.replace(/\u0000/g, "").trim();
-  if (!cleaned) return null;
+  const source = await readDocument(buffer, mimetype, fileName);
+  if (!source) return null;
+  const { pageCount } = source;
+  const cleaned = source.passages.map((p) => p.text).join("\n\n");
 
   if (cleaned.length > MAX_AI_DOCUMENT_CHARS) {
     return {

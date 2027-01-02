@@ -4,6 +4,7 @@ import { BotConfig, log } from "../../infrastructure/config/config.js";
 import { WebSocketInfo } from "../../shared/types/types.js";
 import { SessionService } from "../../domain/services/SessionService.js";
 import {
+  buildMediaMessageContent,
   extractPlainTextFromMessage,
   getQuotedContext,
 } from "../../shared/utils/mediaHelper.js";
@@ -127,12 +128,17 @@ ${BotConfig.prefix}diagram --doc --nobg graph LR; A-->B`,
       const caption = `📐 *Diagram (${metaParts.join(" • ")})*`;
 
       if (asDocument) {
-        await sock.sendMessage(jid, {
-          document: png,
-          mimetype: "image/png",
-          fileName: `diagram-${diagramType}.png`,
-          caption,
-        });
+        await sock.sendMessage(
+          jid,
+          buildMediaMessageContent({
+            type: "document",
+            media: png,
+            mimetype: "image/png",
+            fileName: `diagram-${diagramType}.png`,
+            caption,
+            previewImage: png,
+          }),
+        );
         return;
       }
 

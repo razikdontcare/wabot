@@ -269,6 +269,37 @@ export async function loadMcpTools(
   return { tools, instructions: sections.join("") };
 }
 
+export function getPendingConfirmations(
+  sessionKey: string,
+): ReadonlyArray<{
+  toolName: string;
+  args: Record<string, unknown>;
+  createdAt: number;
+}> {
+  const entries = pendingConfirmations.get(sessionKey);
+  if (!entries || entries.length === 0) return [];
+  const valid = entries.filter(
+    ({ createdAt }) => Date.now() - createdAt < CONFIRMATION_TTL_MS,
+  );
+  if (valid.length === 0) {
+    pendingConfirmations.delete(sessionKey);
+    return [];
+  }
+  pendingConfirmations.set(sessionKey, valid);
+  return valid.map((item) => ({
+    toolName: item.toolName,
+    args: { ...item.args },
+    createdAt: item.createdAt,
+  }));
+}
+
+export function clearPendingConfirmations(sessionKey: string): number {
+  const entries = pendingConfirmations.get(sessionKey);
+  if (!entries) return 0;
+  pendingConfirmations.delete(sessionKey);
+  return entries.length;
+}
+
 export async function resetMcpStateForTests(): Promise<void> {
   const open = [...connections.values()];
   connections.clear();

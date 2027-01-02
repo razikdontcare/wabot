@@ -13,6 +13,7 @@ import {
   FreeGamesService,
   GamerPowerGiveaway,
 } from "../../domain/services/FreeGamesService.js";
+import { sendFreeGameOffer } from "../../domain/services/FreeGamesFormatter.js";
 
 export class FreeGamesCommand extends CommandInterface {
   static commandInfo: CommandInfo = {
@@ -124,9 +125,7 @@ Ketik */freegames reset confirm* untuk melanjutkan.`,
         const targetUrl = await freeGamesService.resolveRedirectLocation(
           giveaway.open_giveaway_url,
         );
-        await sock.sendMessage(jid, {
-          text: formatFreeGamesMessage(giveaway, targetUrl),
-        });
+        await sendFreeGameOffer(sock, jid, giveaway, targetUrl);
       }
 
       return;
@@ -172,9 +171,7 @@ Ketik */freegames reset confirm* untuk melanjutkan.`,
           const targetUrl = await freeGamesService.resolveRedirectLocation(
             giveaway.open_giveaway_url,
           );
-          await sock.sendMessage(jid, {
-            text: formatFreeGamesMessage(giveaway, targetUrl),
-          });
+          await sendFreeGameOffer(sock, jid, giveaway, targetUrl);
         }
 
         return;
@@ -187,9 +184,7 @@ Ketik */freegames reset confirm* untuk melanjutkan.`,
           giveaway.open_giveaway_url,
         );
         try {
-          await sock.sendMessage(jid, {
-            text: formatFreeGamesMessage(giveaway, targetUrl),
-          });
+          await sendFreeGameOffer(sock, jid, giveaway, targetUrl);
           sentGiveaways.push(giveaway);
         } catch (error) {
           log.error(`Failed to send giveaway ${giveaway.id} to ${jid}:`, error);
@@ -225,72 +220,4 @@ Ketik */freegames reset confirm* untuk melanjutkan.`,
       text: `${BotConfig.emoji.success} Notifikasi free games diaktifkan untuk grup ini.\n\nGrup ini akan menerima update saat ada giveaway game baru dari GamerPower.\nGunakan */freegames off* untuk menonaktifkan.`,
     });
   }
-}
-
-function formatFreeGamesMessage(
-  giveaway: GamerPowerGiveaway,
-  targetUrl: string,
-): string {
-  const endDate = formatFreeGamesEndDate(giveaway.end_date);
-  const worth =
-    giveaway.worth && giveaway.worth !== "N/A" ? giveaway.worth : "Gratis";
-
-  return [
-    "🎁 *Giveaway Game Baru Terdeteksi!*",
-    "",
-    `🎮 *${giveaway.title}*`,
-    `💰 Worth: ${worth}`,
-    `🖥️ Platform: ${giveaway.platforms || "N/A"}`,
-    `🧩 Type: ${giveaway.type || "N/A"}`,
-    `⏳ Berakhir: ${endDate}`,
-    `🔗 Link: ${targetUrl}`,
-  ].join("\n");
-}
-
-function formatFreeGamesEndDate(rawEndDate?: string): string {
-  if (!rawEndDate || rawEndDate === "N/A") {
-    return "Tidak diketahui";
-  }
-
-  const normalized = rawEndDate.trim();
-
-  const match = normalized.match(
-    /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/,
-  );
-
-  let parsedDate: Date | null = null;
-
-  if (match) {
-    const [, year, month, day, hour = "00", minute = "00", second = "00"] =
-      match;
-    parsedDate = new Date(
-      Number(year),
-      Number(month) - 1,
-      Number(day),
-      Number(hour),
-      Number(minute),
-      Number(second),
-    );
-  } else {
-    const fallback = new Date(normalized);
-    if (!Number.isNaN(fallback.getTime())) {
-      parsedDate = fallback;
-    }
-  }
-
-  if (!parsedDate) {
-    return normalized;
-  }
-
-  const formatted = new Intl.DateTimeFormat("id-ID", {
-    day: "2-digit",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    // timeZone: "Asia/Jakarta",
-  }).format(parsedDate);
-
-  return `${formatted} WIB`;
 }

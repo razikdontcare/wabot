@@ -16,6 +16,13 @@ import {
   parseIndonesianDate,
 } from "../../shared/utils/indonesianDateParser.js";
 import { AIProviderRouterService } from "../../domain/services/AIProviderRouterService.js";
+import {
+  cancelNativeMessage,
+  scheduleNativeMessage,
+} from "../../domain/services/ScheduledMessageService.js";
+import { sendInteractiveForm } from "../../shared/utils/interactiveHelper.js";
+import { registerPendingForm } from "../handlers/interactiveRouter.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 
 const aiReminderExtractionSchema = z.object({
   status: z.enum(["ok", "invalid"]),
@@ -53,6 +60,8 @@ export class RemindCommand extends CommandInterface {
     description: "Buat pengingat dengan bahasa natural Indonesia.",
     helpText: `*Cara pakai:* ⏰
 • *${BotConfig.prefix}remind <waktu> <pesan>* — Buat pengingat
+• *${BotConfig.prefix}remind --native <waktu> <pesan>* — Jadwalkan langsung via WhatsApp Native Scheduled Message
+• *${BotConfig.prefix}remind form* — Buat pengingat lewat form interaktif
 • Bisa pakai pemisah antara waktu dan pesan: '|'' atau '-'
   Contoh: *${BotConfig.prefix}remind 2 jam lagi | tidur*  atau  *${BotConfig.prefix}remind besok pagi - meeting penting*
 • *${BotConfig.prefix}remind list* — Lihat semua pengingat
@@ -111,6 +120,12 @@ export class RemindCommand extends CommandInterface {
 
       const subcommand = args[0].toLowerCase();
 
+      // Interactive form
+      if (subcommand === "form" || subcommand === "setup") {
+        await this.handleForm(jid, user, sock, msg, config);
+        return;
+      }
+
       // List reminders
       if (subcommand === "list" || subcommand === "daftar") {
         await this.handleList(reminderService, user, jid, sock, config);
@@ -129,8 +144,18 @@ export class RemindCommand extends CommandInterface {
         return;
       }
 
-      // Create new reminder
-      await this.handleCreate(reminderService, user, jid, sock, config, args);
+      // Create new reminder (supports optional --native flag)
+      const useNative = args.some((a) => a.toLowerCase() === "--native");
+      const filteredArgs = args.filter((a) => a.toLowerCase() !== "--native");
+      await this.handleCreate(
+        reminderService,
+        user,
+        jid,
+        sock,
+        config,
+        filteredArgs,
+        useNative,
+      );
     } catch (error) {
       log.error("Error in RemindCommand:", error);
       await sock.sendMessage(jid, {
@@ -149,6 +174,7 @@ export class RemindCommand extends CommandInterface {
     sock: WebSocketInfo,
     config: typeof BotConfig,
     args: string[],
+    useNative = false,
   ): Promise<void> {
     // Check user's reminder count
     const count = await reminderService.countUserReminders(user);
@@ -214,25 +240,135 @@ export class RemindCommand extends CommandInterface {
       return;
     }
 
-    // Create reminder
+    // Create reminder (native WhatsApp scheduled message or cron fallback)
     const groupId = jid.endsWith("@g.us") ? jid : undefined;
+    const formattedDate = formatIndonesianDate(parsedDate);
+    let deliveryMode: "cron" | "native" = "cron";
+    let scheduledMessageKey:
+      | {
+          remoteJid?: string | null;
+          id?: string | null;
+          fromMe?: boolean | null;
+          participant?: string | null;
+        }
+      | undefined;
+    let fallbackNote = "";
+
+    if (useNative) {
+      try {
+        const nativeText =
+          `⏰ *Reminder (Native)!*\n\n📝 ${message.trim()}\n\n` +
+          `🕐 Dijadwalkan: ${formattedDate}\n\n@${user.split("@")[0]}`;
+        const scheduled = await scheduleNativeMessage(
+          sock,
+          jid,
+          { text: nativeText, mentions: [user] },
+          parsedDate,
+        );
+        deliveryMode = "native";
+        scheduledMessageKey = {
+          remoteJid: scheduled.key.remoteJid,
+          id: scheduled.key.id,
+          fromMe: scheduled.key.fromMe,
+          participant: scheduled.key.participant,
+        };
+      } catch (nativeErr) {
+        log.warn(
+          "[RemindCommand] Native scheduling failed, falling back to cron:",
+          nativeErr instanceof Error ? nativeErr.message : String(nativeErr),
+        );
+        fallbackNote =
+          `\n\n_Catatan: penjadwalan native tidak tersedia (${nativeErr instanceof Error ? nativeErr.message : "gagal"}), otomatis disimpan via scheduler cron._`;
+      }
+    }
+
     const reminderId = await reminderService.create({
       userId: user,
       groupId,
       message: message.trim(),
       scheduledTime: parsedDate,
       timezone: 7, // WIB
+      deliveryMode,
+      ...(scheduledMessageKey ? { scheduledMessageKey } : {}),
     });
 
-    const formattedDate = formatIndonesianDate(parsedDate);
-
+    const modeBadge =
+      deliveryMode === "native" ? "⚡ Native (WhatsApp)" : "🕒 Cron (Bot)";
     await sock.sendMessage(jid, {
-      text: `${config.emoji.success} Reminder berhasil dibuat! ✨\n\n📝 *Pesan:* ${message.trim()}\n⏰ *Waktu:* ${formattedDate}\n🆔 *ID:* #${count + 1}\n\nAku akan ingetin kamu nanti ya! 💭`,
+      text: `${config.emoji.success} Reminder berhasil dibuat! ✨\n\n📝 *Pesan:* ${message.trim()}\n⏰ *Waktu:* ${formattedDate}\n📡 *Mode:* ${modeBadge}\n🆔 *ID:* #${count + 1}\n\nAku akan ingetin kamu nanti ya! 💭${fallbackNote}`,
     });
 
     log.info(
-      `Reminder created: ${reminderId} for user ${user} at ${parsedDate}`,
+      `Reminder created: ${reminderId} (${deliveryMode}) for user ${user} at ${parsedDate}`,
     );
+  }
+
+  private async handleForm(
+    jid: string,
+    user: string,
+    sock: WebSocketInfo,
+    msg: proto.IWebMessageInfo,
+    config: typeof BotConfig,
+  ): Promise<void> {
+    registerPendingForm({
+      kind: "remind_create",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+    });
+
+    await sendInteractiveForm(sock, jid, {
+      title: "⏰ Buat Pengingat",
+      body: "Atur waktu, mode pengiriman, dan pesan pengingatmu lewat form di bawah:",
+      footer: `${config.name} Reminder (WIB)`,
+      fallbackText:
+        `Gunakan perintah manual:\n` +
+        `• *${config.prefix}remind 1 jam lagi | cek oven*\n` +
+        `• *${config.prefix}remind --native besok pagi | meeting*`,
+      form: {
+        button: "Isi Form Reminder",
+        steps: [
+          {
+            type: "choice",
+            id: "time_preset",
+            label: "Kapan harus diingatkan?",
+            default: "1 jam lagi",
+            options: [
+              { id: "15 menit lagi", title: "15 menit lagi" },
+              { id: "1 jam lagi", title: "1 jam lagi" },
+              { id: "3 jam lagi", title: "3 jam lagi" },
+              { id: "besok pagi", title: "Besok pagi (08:00)" },
+              { id: "custom", title: "Tulis waktu sendiri" },
+            ],
+          },
+          {
+            type: "pills",
+            id: "delivery",
+            label: "Mode pengiriman",
+            default: "cron",
+            options: [
+              { id: "cron", title: "Cron (Stabil)" },
+              { id: "native", title: "Native WA" },
+            ],
+          },
+          {
+            type: "text",
+            label: "Detail pengingat",
+            fields: [
+              {
+                id: "message",
+                label: "Pesan reminder",
+                required: true,
+              },
+              {
+                id: "custom_time",
+                label: "Waktu kustom (jika pilih 'Tulis waktu sendiri')",
+                required: false,
+              },
+            ],
+          },
+        ],
+      },
+    });
   }
 
   private async parseReminderInputWithAI(
@@ -423,7 +559,8 @@ export class RemindCommand extends CommandInterface {
 
     reminders.forEach((reminder, index) => {
       const formattedDate = formatIndonesianDate(reminder.scheduledTime);
-      text += `*${index + 1}.* ${reminder.message}\n`;
+      const badge = reminder.deliveryMode === "native" ? "⚡ Native" : "🕒 Cron";
+      text += `*${index + 1}.* ${reminder.message} _(${badge})_\n`;
       text += `   ⏰ ${formattedDate}\n\n`;
     });
 
@@ -469,11 +606,23 @@ export class RemindCommand extends CommandInterface {
     }
 
     const reminder = reminders[index];
+    let nativeNote = "";
+    if (reminder.deliveryMode === "native" && reminder.scheduledMessageKey) {
+      const cancelRes = await cancelNativeMessage(
+        sock,
+        reminder.groupId || reminder.userId,
+        reminder.scheduledMessageKey,
+      );
+      nativeNote = cancelRes.cancelled
+        ? "\n_Pesan terjadwal native juga telah dibatalkan di WhatsApp._"
+        : `\n_Catatan: ${cancelRes.reason}_`;
+    }
+
     const deleted = await reminderService.delete(reminder._id!, user);
 
     if (deleted) {
       await sock.sendMessage(jid, {
-        text: `${config.emoji.success} Reminder berhasil dihapus! 🗑️\n\n❌ "${reminder.message}"`,
+        text: `${config.emoji.success} Reminder berhasil dihapus! 🗑️\n\n❌ "${reminder.message}"${nativeNote}`,
       });
     } else {
       await sock.sendMessage(jid, {
@@ -492,6 +641,21 @@ export class RemindCommand extends CommandInterface {
     sock: WebSocketInfo,
     config: typeof BotConfig,
   ): Promise<void> {
+    const active = await reminderService.getUserReminders(user, false);
+    let nativeUnscheduled = 0;
+    let nativeMissed = 0;
+    for (const reminder of active) {
+      if (reminder.deliveryMode === "native" && reminder.scheduledMessageKey) {
+        const res = await cancelNativeMessage(
+          sock,
+          reminder.groupId || reminder.userId,
+          reminder.scheduledMessageKey,
+        );
+        if (res.cancelled) nativeUnscheduled++;
+        else nativeMissed++;
+      }
+    }
+
     const count = await reminderService.deleteAllUserReminders(user);
 
     if (count === 0) {
@@ -501,8 +665,13 @@ export class RemindCommand extends CommandInterface {
       return;
     }
 
+    const extra =
+      nativeUnscheduled > 0 || nativeMissed > 0
+        ? `\n_Native WA dibatalkan: ${nativeUnscheduled}${nativeMissed > 0 ? `, gagal dibatalkan di server (kemungkinan restart): ${nativeMissed}` : ""}._`
+        : "";
+
     await sock.sendMessage(jid, {
-      text: `${config.emoji.success} Semua reminder berhasil dihapus! 🗑️\n\nTotal ${count} reminder dihapus.`,
+      text: `${config.emoji.success} Semua reminder berhasil dihapus! 🗑️\n\nTotal ${count} reminder dihapus.${extra}`,
     });
   }
 }

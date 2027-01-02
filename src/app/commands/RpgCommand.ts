@@ -41,6 +41,13 @@ import { RpgNarratorService } from "../../domain/services/rpg/RpgNarratorService
 import { RpgWorldService } from "../../domain/services/rpg/RpgWorldService.js";
 import { renderMapPng } from "../../domain/services/rpg/RpgMapRenderer.js";
 import { RPG_ARCHETYPES, RPG_ITEMS, RPG_SKILLS } from "../../domain/services/rpg/rpgContent.js";
+import {
+  sendInteractiveForm,
+  sendListMessage,
+  sendReplyButtons,
+} from "../../shared/utils/interactiveHelper.js";
+import { registerPendingForm } from "../handlers/interactiveRouter.js";
+import { getEffectiveUserIds } from "../../shared/utils/userRoles.js";
 import type {
   RpgArchetype,
   RpgDirection,
@@ -103,6 +110,11 @@ export class RpgCommand extends CommandInterface {
     try {
       if (!raw || sub === "help" || sub === "bantuan") {
         await sock.sendMessage(jid, { text: helpText(BotConfig.prefix) });
+        return;
+      }
+
+      if (sub === "form" || sub === "setup") {
+        await this.handleSetupForm(jid, user, sock, msg, isGroup);
         return;
       }
 
@@ -234,12 +246,18 @@ export class RpgCommand extends CommandInterface {
       await this.runs.ensureIndexes().catch(() => undefined);
       await this.runs.create(run);
 
-      await sock.sendMessage(jid, {
-        text:
+      await sendReplyButtons(sock, jid, {
+        body:
           `🕯️ *${world.title}* — ${world.region}\n_${world.premise}_\n\n` +
           `Party dibuka oleh *${hero(run).name}*. Minimal 2 pemain.\n\n` +
           `• *${BotConfig.prefix}rpg gabung [pendekar|dukun|penjelajah]*\n` +
           `• *${BotConfig.prefix}rpg mulai petualangan*`,
+        footer: "Tap tombol atau ketik perintah",
+        buttons: [
+          { id: "cmd:rpg gabung", text: "🤝 Gabung" },
+          { id: "cmd:rpg mulai petualangan", text: "⚔️ Berangkat" },
+          { id: "cmd:rpg status", text: "📊 Status" },
+        ],
       });
       return;
     }
@@ -276,7 +294,7 @@ export class RpgCommand extends CommandInterface {
         `❤️ ${hero(run).hp}/${hero(run).maxHp} · 💧 ${hero(run).mp}/${hero(run).maxMp} · 💰 ${run.shared.gold}\n\n` +
         `_Ketik ${BotConfig.prefix}rpg 1 untuk memilih aksi, atau tulis aksi bebas._`,
     });
-    await sock.sendMessage(jid, { text: renderScene(run) });
+    await this.sendSceneWithControls(sock, jid, run, renderScene(run));
   }
 
   private async handleJoin(
@@ -497,9 +515,12 @@ export class RpgCommand extends CommandInterface {
 
     await this.runs.save(result.run);
     const text = renderScene(result.run, result.lines, narration?.narration ?? null);
-    await sock.sendMessage(jid, {
-      text: result.run.status === "ended" ? `${text}\n\n🏁 _Perjalanan selesai._` : text,
-    });
+    await this.sendSceneWithControls(
+      sock,
+      jid,
+      result.run,
+      result.run.status === "ended" ? `${text}\n\n🏁 _Perjalanan selesai._` : text,
+    );
     void user;
   }
 
@@ -734,8 +755,132 @@ export class RpgCommand extends CommandInterface {
     }
 
     await this.runs.save(run);
-    await sock.sendMessage(jid, {
-      text: renderScene(run, extraLines, narration),
+    await this.sendSceneWithControls(
+      sock,
+      jid,
+      run,
+      renderScene(run, extraLines, narration),
+    );
+  }
+
+  private async handleSetupForm(
+    jid: string,
+    user: string,
+    sock: WebSocketInfo,
+    msg: proto.IWebMessageInfo,
+    isGroup: boolean,
+  ): Promise<void> {
+    registerPendingForm({
+      kind: "rpg_setup",
+      jid,
+      userIds: getEffectiveUserIds(user, msg),
+    });
+
+    await sendInteractiveForm(sock, jid, {
+      title: "🧙 Setup Petualangan RPG",
+      body: "Pilih mode permainan, class karakter, dan nama pahlawanmu lewat form di bawah:",
+      footer: `${BotConfig.name} RPG`,
+      fallbackText:
+        `Gunakan perintah manual:\n` +
+        `• Solo: *${BotConfig.prefix}rpg mulai solo [pendekar|dukun|penjelajah] [nama]*\n` +
+        `• Party (grup): *${BotConfig.prefix}rpg mulai [pendekar|dukun|penjelajah]*`,
+      form: {
+        button: "Mulai Setup RPG",
+        steps: [
+          {
+            type: "pills",
+            id: "mode",
+            label: "Mode permainan",
+            default: isGroup ? "party" : "solo",
+            options: [
+              { id: "solo", title: "Solo" },
+              { id: "party", title: "Party" },
+            ],
+          },
+          {
+            type: "choice",
+            id: "archetype",
+            label: "Pilih class karakter",
+            default: "pendekar",
+            options: [
+              { id: "pendekar", title: "Pendekar (Tangguh)" },
+              { id: "dukun", title: "Dukun (Mantra)" },
+              { id: "penjelajah", title: "Penjelajah (Lincah)" },
+            ],
+          },
+          {
+            type: "text",
+            label: "Identitas karakter (opsional untuk Party)",
+            fields: [
+              {
+                id: "hero_name",
+                label: "Nama pahlawan",
+                required: false,
+                default: (msg.pushName || "Pengembara").slice(0, 24),
+              },
+            ],
+          },
+        ],
+      },
+    });
+  }
+
+  private async sendSceneWithControls(
+    sock: WebSocketInfo,
+    jid: string,
+    run: RpgRun,
+    text: string,
+  ): Promise<void> {
+    if (run.status === "ended" || run.status === "defeated") {
+      await sendReplyButtons(sock, jid, {
+        body: text,
+        buttons: [{ id: "cmd:rpg mulai", text: "🔄 Mulai Baru" }],
+      });
+      return;
+    }
+
+    const choices = buildChoices(run);
+    const cmdPrefix = run.mode === "party" ? "cmd:rpg vote" : "cmd:rpg";
+
+    if (choices.length === 0) {
+      await sock.sendMessage(jid, { text });
+      return;
+    }
+
+    if (choices.length <= 3) {
+      await sendReplyButtons(sock, jid, {
+        body: text,
+        footer: run.mode === "party" ? "Tap untuk vote aksi party" : "Tap untuk memilih aksi",
+        buttons: choices.map((choice, idx) => ({
+          id: `${cmdPrefix} ${idx + 1}`,
+          text: `${idx + 1}. ${choice.label}`,
+        })),
+      });
+      return;
+    }
+
+    await sendListMessage(sock, jid, {
+      body: text,
+      footer: run.mode === "party" ? "Menu aksi & vote party" : "Menu aksi RPG",
+      buttonText: "Pilih Aksi",
+      sections: [
+        {
+          title: run.mode === "party" ? "Vote Aksi Party" : "Aksi Tersedia",
+          rows: choices.slice(0, 10).map((choice, idx) => ({
+            id: `${cmdPrefix} ${idx + 1}`,
+            title: `${idx + 1}. ${choice.label}`,
+          })),
+        },
+        {
+          title: "Info & Peta",
+          rows: [
+            { id: "cmd:rpg peta", title: "🗺️ Peta", description: "Lihat posisi di peta rimba" },
+            { id: "cmd:rpg status", title: "📊 Status", description: "Cek HP, MP, dan level" },
+            { id: "cmd:rpg tas", title: "🎒 Tas", description: "Lihat inventaris dan emas" },
+            { id: "cmd:rpg jurnal", title: "📜 Jurnal", description: "Ringkasan petualangan" },
+          ],
+        },
+      ],
     });
   }
 
